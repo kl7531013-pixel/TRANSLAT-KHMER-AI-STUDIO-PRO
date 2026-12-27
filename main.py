@@ -212,10 +212,11 @@ class ProcessRequest(BaseModel):
     segment_minutes: int = Field(default=5, ge=1, le=20)
     title: str = ""
     ticker: str = ""
-    blur_x: float | None = None
-    blur_y: float | None = None
-    blur_w: float | None = None
-    blur_h: float | None = None
+    # Normalized blur rectangle (0..1). Defaults cover the common lower subtitle band.
+    blur_x: float = Field(default=0.0, ge=0.0, le=1.0)
+    blur_y: float = Field(default=0.68, ge=0.0, le=1.0)
+    blur_w: float = Field(default=1.0, ge=0.05, le=1.0)
+    blur_h: float = Field(default=0.24, ge=0.05, le=1.0)
     auto_cover: bool = True
     ocr_interval: float = Field(default=2.5, ge=1.0, le=8.0)
 
@@ -382,8 +383,26 @@ def process_video(payload: ProcessRequest, job_id=None):
         output_name = "khmer_" + uuid.uuid4().hex + ".mp4"
         output = OUTPUT_DIR / output_name
         srt_path = str(srt).replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
-        vf = ["scale=720:1280:force_original_aspect_ratio=increase", "crop=720:1280",
-              "subtitles='" + srt_path + "':charenc=UTF-8:force_style='FontName=Noto Sans Khmer,FontSize=22,Outline=2,Shadow=1,Alignment=2,MarginV=55'"]
+        subtitle_filter = "subtitles='" + srt_path + "':charenc=UTF-8:force_style='FontName=Noto Sans Khmer,FontSize=25,Outline=2,Shadow=1,Alignment=2,MarginV=55'"
+        vf = ["scale=720:1280:force_original_aspect_ratio=increase", "crop=720:1280"]
+        # Blur the original subtitle strip before drawing the new Khmer captions.
+        # This is a safe default region, not OCR-based text detection; the source may
+        # place captions elsewhere, so users can disable it or adjust normalized values.
+        if payload.auto_cover:
+            bx = max(0.0, min(0.95, payload.blur_x))
+            by = max(0.0, min(0.95, payload.blur_y))
+            bw = max(0.05, min(1.0 - bx, payload.blur_w))
+            bh = max(0.05, min(1.0 - by, payload.blur_h))
+            vf = [
+                "split[base][blur_src]",
+                f"[blur_src]crop=w=iw*{bw}:h=ih*{bh}:x=iw*{bx}:y=ih*{by},boxblur=20:2[blurred]",
+                "[base][blurred]overlay=x=W*"+str(bx)+":y=H*"+str(by)+"[covered]",
+                "[covered]scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280[framed]",
+                "[framed]"+subtitle_filter+"[captioned]"
+            ]
+        else:
+            vf = ["scale=720:1280:force_original_aspect_ratio=increase", "crop=720:1280",
+                  subtitle_filter]
         if auto_title:
             title = auto_title.replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'").replace("%", "\\%")
             vf.append("drawtext=text='" + title + "':fontfile=/usr/share/fonts/truetype/noto/NotoSansKhmer-Regular.ttf:fontcolor=white:fontsize=30:borderw=3:x=(w-text_w)/2:y=h*0.05")
@@ -391,10 +410,45 @@ def process_video(payload: ProcessRequest, job_id=None):
             ticker = payload.ticker.replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'").replace("%", "\\%")
             vf.append("drawtext=text='" + ticker + "':fontfile=/usr/share/fonts/truetype/noto/NotoSansKhmer-Regular.ttf:fontcolor=white:fontsize=22:borderw=2:x=w-mod(t*100\\,w+text_w):y=h*0.90")
         update_job(job_id, 90, "កំពុងបញ្ចូល Subtitle និង Export វីដេអូ...")
-        run_cmd(["ffmpeg", "-y", "-i", str(src), "-i", str(dubbed), "-vf", ",".join(vf),
-                 "-map", "0:v:0", "-map", "1:a:0", "-c:v", "libx264", "-preset", "ultrafast",
-                 "-threads", "1", "-crf", "27", "-c:a", "aac", "-b:a", "96k",
-                 "-shortest", "-movflags", "+faststart", str(output)])
+        # Add title/ticker to the final video filter chain after Khmer subtitles.
+        if auto_title:
+            title = auto_title.replace("\\\\", "\\\\\\\\").replace(":", "\\\\:").replace("'", "\\\\'").replace("%", "\\\\%")
+            title_filter = "drawtext=text='" + title + "':fontfile=/usr/share/fonts/truetype/noto/NotoSansKhmer-Regular.ttf:fontcolor=white:fontsize=30:borderw=3:x=(w-text_w)/2:y=h*0.05"
+            if payload.auto_cover:
+                vf.append("[captioned]"+title_filter+"[vtitle]")
+            else:
+                vf.append(title_filter)
+        if payload.ticker.strip():
+            ticker = payload.ticker.replace("\\\\", "\\\\\\\\").replace(":", "\\\\:").replace("'", "\\\\'").replace("%", "\\\\%")
+            ticker_filter = "drawtext=text='" + ticker + "':fontfile=/usr/share/fonts/truetype/noto/NotoSansKhmer-Regular.ttf:fontcolor=white:fontsize=22:borderw=2:x=w-mod(t*100\\\\,w+text_w):y=h*0.90"
+            if payload.auto_cover or auto_title:
+                prev = "vtitle" if auto_title else "captioned"
+                vf.append("["+prev+"]"+ticker_filter+"[vout]")
+            else:
+                vf.append(ticker_filter)
+        if payload.auto_cover:
+            if payload.ticker.strip():
+                vf[-1] = vf[-1] + "[vout]" if not vf[-1].endswith("[vout]") else vf[-1]
+            elif auto_title:
+                vf[-1] = vf[-1] + "[vout]"
+            else:
+                vf[-1] = vf[-1] + "[vout]"
+            filter_graph = ";".join(vf)
+            video_map = "[vout]"
+        else:
+            filter_graph = ",".join(vf)
+            video_map = "[vout]" if (auto_title or payload.ticker.strip()) else "0:v:0"
+        cmd = ["ffmpeg", "-y", "-i", str(src), "-i", str(dubbed)]
+        if payload.auto_cover:
+            cmd += ["-filter_complex", filter_graph, "-map", video_map]
+        elif auto_title or payload.ticker.strip():
+            cmd += ["-vf", filter_graph, "-map", "0:v:0"]
+        else:
+            cmd += ["-vf", filter_graph, "-map", "0:v:0"]
+        cmd += ["-map", "1:a:0", "-c:v", "libx264", "-preset", "ultrafast",
+                "-threads", "1", "-crf", "27", "-c:a", "aac", "-b:a", "96k",
+                "-shortest", "-movflags", "+faststart", str(output)]
+        run_cmd(cmd)
         return {"success": True, "filename": output_name, "url": "/outputs/" + output_name,
                 "segments": len(segments), "detected_language": language, "voice": used_voice,
                 "auto_title": auto_title, "audio_track": "Khmer narration only",
@@ -407,7 +461,11 @@ PROCESS_LOCK = threading.Lock()
 
 def update_job(job_id, progress, message):
     if job_id and job_id in JOBS:
-        JOBS[job_id].update({"progress": max(0, min(99, int(progress))), "message": message})
+        import time
+        started = JOBS[job_id].get("started_at", time.time())
+        JOBS[job_id].update({"progress": max(0, min(99, int(progress))),
+                             "message": message,
+                             "elapsed_seconds": int(time.time() - started)})
 
 def generate_khmer_title(translated_segments):
     prompt = ("បង្កើតចំណងជើងរឿងខ្លីជាភាសាខ្មែរ មិនលើស ៨ ពាក្យ។ ត្រឡប់តែចំណងជើងប៉ុណ្ណោះ។\\n" + " ".join(translated_segments)[:5000])
