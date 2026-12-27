@@ -216,6 +216,8 @@ class ProcessRequest(BaseModel):
     blur_y: float | None = None
     blur_w: float | None = None
     blur_h: float | None = None
+    auto_cover: bool = True
+    ocr_interval: float = Field(default=2.5, ge=1.0, le=8.0)
 
 def run_cmd(args):
     p = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -280,7 +282,7 @@ def media_duration(path: Path) -> float:
     return float(value)
 
 
-def process_video(payload: ProcessRequest):
+def process_video(payload: ProcessRequest, job_id=None):
     if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
         raise RuntimeError("FFmpeg/FFprobe មិនទាន់ដំឡើងនៅ Server")
     source = Path(payload.filename).name
@@ -293,10 +295,13 @@ def process_video(payload: ProcessRequest):
     with tempfile.TemporaryDirectory(dir=str(BASE_DIR)) as td:
         work = Path(td)
         duration = media_duration(src)
+        update_job(job_id, 3, "កំពុងវិភាគវីដេអូ...")
         chunk_seconds = max(60, min(600, int(payload.segment_minutes) * 60))
         segments = []
         language = payload.source_language
-        for offset in range(0, int(duration) + 1, chunk_seconds):
+        chunk_count = max(1, (int(duration) + chunk_seconds) // chunk_seconds)
+        for chunk_index, offset in enumerate(range(0, int(duration) + 1, chunk_seconds)):
+            update_job(job_id, 5 + 25 * chunk_index / chunk_count, f"កំពុងស្ដាប់សំឡេងផ្នែក {chunk_index+1}/{chunk_count}")
             length = min(chunk_seconds, duration - offset)
             if length <= 0:
                 break
@@ -315,7 +320,10 @@ def process_video(payload: ProcessRequest):
         segments.sort(key=lambda x: x["start"])
         if not segments:
             raise RuntimeError("មិនបានរកឃើញសំឡេងនិយាយក្នុងវីដេអូ")
+        update_job(job_id, 35, "កំពុងបកប្រែអត្ថបទជាភាសាខ្មែរ...")
         translated = gemini_translate_many([x["text"] for x in segments], language)
+        auto_title = payload.title.strip() or generate_khmer_title(translated)
+        update_job(job_id, 48, "កំពុងរៀបចំអក្សរខ្មែរ...")
         srt = work / "khmer.srt"
         with srt.open("w", encoding="utf-8") as sf:
             for i, (seg, text) in enumerate(zip(segments, translated), 1):
@@ -334,6 +342,7 @@ def process_video(payload: ProcessRequest):
             run_cmd(["ffmpeg", "-y", "-f", "lavfi", "-i", "anullsrc=r=24000:cl=mono",
                      "-t", str(segments[0]["start"]), "-c:a", "libmp3lame", "-b:a", "48k", str(silence)])
             playlist.append(silence)
+        update_job(job_id, 62, "កំពុងបង្កើតសំឡេងខ្មែរ...")
         for i, text in enumerate(translated):
             raw = work / ("raw_" + str(i) + ".mp3")
             clean = " ".join(text.split())
@@ -356,13 +365,14 @@ def process_video(payload: ProcessRequest):
             next_start = segments[i + 1]["start"] if i + 1 < len(segments) else duration
             slot = max(0.25, next_start - segments[i]["start"])
             raw_duration = media_duration(raw)
-            tempo = max(1.0, min(1.6, raw_duration / slot))
+            tempo = max(1.0, min(2.5, raw_duration / slot))
             slot_file = work / ("slot_" + str(i) + ".mp3")
             run_cmd(["ffmpeg", "-y", "-i", str(raw), "-af",
                      "atempo=" + str(tempo) + ",apad,atrim=duration=" + str(slot),
                      "-ac", "1", "-ar", "24000", "-c:a", "libmp3lame", "-b:a", "48k", str(slot_file)])
             playlist.append(slot_file)
             raw.unlink(missing_ok=True)
+            update_job(job_id, 62 + 23 * (i+1) / max(1,len(translated)), f"កំពុងបង្កើតសំឡេងខ្មែរ {i+1}/{len(translated)}")
         concat = work / "audio_list.txt"
         with concat.open("w", encoding="utf-8") as cf:
             for item in playlist:
@@ -374,18 +384,20 @@ def process_video(payload: ProcessRequest):
         srt_path = str(srt).replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
         vf = ["scale=720:1280:force_original_aspect_ratio=increase", "crop=720:1280",
               "subtitles='" + srt_path + "':charenc=UTF-8:force_style='FontName=Noto Sans Khmer,FontSize=22,Outline=2,Shadow=1,Alignment=2,MarginV=55'"]
-        if payload.title.strip():
-            title = payload.title.replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'").replace("%", "\\%")
+        if auto_title:
+            title = auto_title.replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'").replace("%", "\\%")
             vf.append("drawtext=text='" + title + "':fontfile=/usr/share/fonts/truetype/noto/NotoSansKhmer-Regular.ttf:fontcolor=white:fontsize=30:borderw=3:x=(w-text_w)/2:y=h*0.05")
         if payload.ticker.strip():
             ticker = payload.ticker.replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'").replace("%", "\\%")
             vf.append("drawtext=text='" + ticker + "':fontfile=/usr/share/fonts/truetype/noto/NotoSansKhmer-Regular.ttf:fontcolor=white:fontsize=22:borderw=2:x=w-mod(t*100\\,w+text_w):y=h*0.90")
+        update_job(job_id, 90, "កំពុងបញ្ចូល Subtitle និង Export វីដេអូ...")
         run_cmd(["ffmpeg", "-y", "-i", str(src), "-i", str(dubbed), "-vf", ",".join(vf),
                  "-map", "0:v:0", "-map", "1:a:0", "-c:v", "libx264", "-preset", "ultrafast",
                  "-threads", "1", "-crf", "27", "-c:a", "aac", "-b:a", "96k",
                  "-shortest", "-movflags", "+faststart", str(output)])
         return {"success": True, "filename": output_name, "url": "/outputs/" + output_name,
                 "segments": len(segments), "detected_language": language, "voice": used_voice,
+                "auto_title": auto_title, "audio_track": "Khmer narration only",
                 "message": "វីដេអូបកប្រែរួចរាល់"}
 
 # Long-running work is kept in a lightweight in-process job registry.
@@ -393,14 +405,32 @@ def process_video(payload: ProcessRequest):
 JOBS = {}
 PROCESS_LOCK = threading.Lock()
 
+def update_job(job_id, progress, message):
+    if job_id and job_id in JOBS:
+        JOBS[job_id].update({"progress": max(0, min(99, int(progress))), "message": message})
+
+def generate_khmer_title(translated_segments):
+    prompt = ("បង្កើតចំណងជើងរឿងខ្លីជាភាសាខ្មែរ មិនលើស ៨ ពាក្យ។ ត្រឡប់តែចំណងជើងប៉ុណ្ណោះ។\\n" + " ".join(translated_segments)[:5000])
+    for key in gemini_keys():
+        try:
+            response = requests.post("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",
+                headers={"x-goog-api-key": key}, json={"contents":[{"parts":[{"text":prompt}]}]}, timeout=45)
+            response.raise_for_status()
+            title = "".join(x.get("text","") for x in response.json()["candidates"][0]["content"]["parts"]).strip()
+            if title: return title.strip("\\n \"")
+        except Exception: pass
+    return "រឿងភាគបកប្រែជាភាសាខ្មែរ"
+
 def _run_job(job_id, payload):
-    JOBS[job_id] = {"status": "processing", "progress": 5, "message": "ចាប់ផ្ដើមដំណើរការ"}
+    import time
+    started = time.monotonic()
+    JOBS[job_id] = {"status": "processing", "progress": 1, "message": "ចាប់ផ្ដើមដំណើរការ", "started_at": time.time(), "elapsed_seconds": 0}
     try:
         with PROCESS_LOCK:
-            result = process_video(payload)
-        JOBS[job_id] = {"status": "completed", "progress": 100, "message": "រួចរាល់", "result": result}
+            result = process_video(payload, job_id=job_id)
+        JOBS[job_id].update({"status": "completed", "progress": 100, "message": "រួចរាល់", "result": result, "elapsed_seconds": int(time.monotonic()-started)})
     except Exception as exc:
-        JOBS[job_id] = {"status": "failed", "progress": 0, "message": str(exc)}
+        JOBS[job_id].update({"status": "failed", "progress": 0, "message": str(exc), "elapsed_seconds": int(time.monotonic()-started)})
 
 @app.post("/api/process")
 def process_endpoint(payload: ProcessRequest):
