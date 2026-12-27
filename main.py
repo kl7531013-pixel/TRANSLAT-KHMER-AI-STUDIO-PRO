@@ -1,7 +1,6 @@
 import os
 import uuid
 import shutil
-import subprocess
 from pathlib import Path
 
 from fastapi import FastAPI, UploadFile, File, HTTPException
@@ -28,7 +27,11 @@ allow_methods=[""],
 allow_headers=["*"],
 )
 
-app.mount("/outputs", StaticFiles(directory=str(OUTPUT_DIR)), name="outputs")
+app.mount(
+"/outputs",
+StaticFiles(directory=str(OUTPUT_DIR)),
+name="outputs"
+)
 
 @app.get("/")
 async def home():
@@ -41,11 +44,9 @@ return {
 @app.get("/health")
 async def health():
 return {"status": "healthy"}
-
 @app.post("/api/upload")
 async def upload_video(file: UploadFile = File(...)):
 allowed = {".mp4", ".mov", ".mkv", ".webm"}
-
 ext = Path(file.filename or "").suffix.lower()
 
 if ext not in allowed:
@@ -76,22 +77,28 @@ async def get_video(filename: str):
 safe_name = Path(filename).name
 
 if safe_name != filename:
-    raise HTTPException(status_code=400, detail="Invalid filename")
+    raise HTTPException(
+        status_code=400,
+        detail="Invalid filename"
+    )
 
 filepath = OUTPUT_DIR / safe_name
 
 if not filepath.is_file():
-    raise HTTPException(status_code=404, detail="Video not found")
+    raise HTTPException(
+        status_code=404,
+        detail="Video not found"
+    )
 
 return {
     "filename": safe_name,
     "url": f"/outputs/{safe_name}"
 }
-
 @app.get("/api/ffmpeg")
 async def check_ffmpeg():
-result = shutil.which("ffmpeg")
-return {"installed": bool(result)}
+return {
+"installed": bool(shutil.which("ffmpeg"))
+}
 
 @app.get("/api/languages")
 async def languages():
