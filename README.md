@@ -7,6 +7,7 @@ Mobile-first Khmer video studio UI and FastAPI upload backend.
 - Local video preview and segment timeline planning.
 - Video upload API (500 MB application-level limit) and uploaded-video playback.
 - Title, logo, ticker overlays and draggable blur-region preview.
+- Server-side sampled OCR for English/Chinese text with timed, localized blur overlays; detected subtitle regions are used to position Khmer captions.
 - Docker runtime with FFmpeg and basic PWA setup for Android.
 
 ## Important: AI processing is not complete yet
@@ -14,8 +15,8 @@ The repository does **not** yet perform end-to-end AI translation or final video
 1. Speech recognition / transcription (ASR) with timestamps.
 2. Translation provider integration and secure server-side API-key management.
 3. Khmer text-to-speech with audio timing and voice selection.
-4. OCR detection and video inpainting to remove original on-screen text.
-5. FFmpeg rendering for subtitles, dubbed audio, logo, title, ticker, and 9:16 output.
+4. Tesseract OCR sampling for English/Chinese text and timed blur overlays (inpainting is not included).
+5. FFmpeg rendering for OCR-timed blur regions, Khmer subtitles, dubbed audio, logo, title, ticker, and 9:16 output.
 6. Background jobs, progress tracking, persistent storage, and authenticated downloads.
 
 Never put provider secret keys in browser code or commit them to Git. Use deployment environment variables or a secure server-side key store.
