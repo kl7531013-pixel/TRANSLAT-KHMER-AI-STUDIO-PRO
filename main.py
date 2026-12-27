@@ -218,7 +218,7 @@ class ProcessRequest(BaseModel):
     blur_w: float = Field(default=1.0, ge=0.05, le=1.0)
     blur_h: float = Field(default=0.24, ge=0.05, le=1.0)
     auto_cover: bool = True
-    ocr_interval: float = Field(default=1.5, ge=1.0, le=8.0)
+    ocr_interval: float = Field(default=0.8, ge=0.35, le=4.0)
 
 def run_cmd(args):
     p = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -391,7 +391,7 @@ def detect_text_regions(video_path: Path, duration: float, interval: float, job_
             match.update({"x":left,"y":top,"w":right-left,"h":bottom-top,
                           "start":min(match["start"],item["start"]),
                           "end":max(match["end"],item["end"])})
-    return merged[:100]
+    return merged[:40]
 
 
 def build_video_filter(payload, subtitle_path, title, regions, width, height):
@@ -399,7 +399,7 @@ def build_video_filter(payload, subtitle_path, title, regions, width, height):
     def esc(value):
         return str(value).replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'").replace(",", "\\,")
     active = []
-    for r in regions[:100]:
+    for r in regions[:40]:
         x = max(0, min(width-2, int(r["x"])))
         y = max(0, min(height-2, int(r["y"])))
         w = max(2, min(width-x, int(r["w"])))
@@ -566,7 +566,7 @@ def process_video(payload: ProcessRequest, job_id=None):
 
         with subtitle_file.open("w", encoding="utf-8") as af:
             af.write(
-                "[Script Info]\nScriptType: v4.00+\nPlayResX: 720\nPlayResY: 1280\n"
+                f"[Script Info]\nScriptType: v4.00+\nPlayResX: {video_width}\nPlayResY: {video_height}\n"
                 "WrapStyle: 2\nScaledBorderAndShadow: yes\n\n"
                 "[V4+ Styles]\n"
                 "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, "
