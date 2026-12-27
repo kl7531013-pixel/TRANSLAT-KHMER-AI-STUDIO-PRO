@@ -475,10 +475,7 @@ def process_video(payload: ProcessRequest, job_id=None):
         translated = gemini_translate_many([x["text"] for x in segments], language)
         auto_title = payload.title.strip() or generate_khmer_title(translated)
         update_job(job_id, 48, "កំពុងរៀបចំអក្សរខ្មែរ...")
-        srt = work / "khmer.srt"
-        with srt.open("w", encoding="utf-8") as sf:
-            for i, (seg, text) in enumerate(zip(segments, translated), 1):
-                sf.write(str(i) + "\n" + srt_time(seg["start"]) + " --> " + srt_time(seg["end"]) + "\n" + text + "\n\n")
+        subtitle_file = work / "khmer.ass"
         try:
             available = asyncio.run(edge_tts.list_voices())
         except Exception:
@@ -545,9 +542,45 @@ def process_video(payload: ProcessRequest, job_id=None):
                     "w": int(bw * 720), "h": int(bh * 1280),
                     "start": 0.0, "end": duration
                 }]
+        def ass_time(value):
+            value = max(0.0, float(value))
+            hours = int(value // 3600)
+            minutes = int((value % 3600) // 60)
+            seconds = value % 60
+            return f"{hours}:{minutes:02}:{seconds:05.2f}"
+
+        with subtitle_file.open("w", encoding="utf-8") as af:
+            af.write(
+                "[Script Info]\nScriptType: v4.00+\nPlayResX: 720\nPlayResY: 1280\n"
+                "WrapStyle: 2\nScaledBorderAndShadow: yes\n\n"
+                "[V4+ Styles]\n"
+                "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, "
+                "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, "
+                "ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
+                "Alignment, MarginL, MarginR, MarginV, Encoding\n"
+                "Style: Khmer,Noto Sans Khmer,25,&H00FFFFFF,&H000000FF,&H00101010,"
+                "&H80000000,0,0,0,0,100,100,0,0,1,2,1,5,18,18,18,1\n\n"
+                "[Events]\n"
+                "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+            )
+            for seg, caption in zip(segments, translated):
+                mid = (float(seg["start"]) + float(seg["end"])) / 2
+                candidates = [region for region in regions if region["start"] <= mid <= region["end"]]
+                if candidates:
+                    region = min(candidates, key=lambda x: abs((x["x"] + x["w"] / 2) - 360))
+                    px = max(40, min(680, int(region["x"] + region["w"] / 2)))
+                    py = max(40, min(1240, int(region["y"] + region["h"] / 2)))
+                else:
+                    px, py = 360, 1190
+                clean_caption = str(caption).replace("\\\\", r"\\\\").replace("{", r"\\{").replace("}", r"\\}")
+                af.write(
+                    f"Dialogue: 0,{ass_time(seg['start'])},{ass_time(seg['end'])},"
+                    f"Khmer,,0,0,0,,{{\\\\an5\\\\pos({px},{py})}}{clean_caption}\n"
+                )
+
         output_name = "khmer_" + uuid.uuid4().hex + ".mp4"
         output = OUTPUT_DIR / output_name
-        srt_path = str(srt).replace("\\", "/")
+        srt_path = str(subtitle_file).replace("\\", "/")
         filter_graph = build_video_filter(payload, srt_path, auto_title, regions)
         update_job(job_id, 90, "កំពុងព្រិលបិទអក្សរដើម ដាក់ Subtitle ខ្មែរ និង Export...")
         cmd = [
