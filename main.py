@@ -259,11 +259,59 @@ def process_video(payload: ProcessRequest):
                 audio_tasks.append((translated, mp3))
 
         async def make_tts_batch():
-            semaphore = asyncio.Semaphore(3)
+            # Discover voices at runtime: Edge-TTS voice availability can change.
+            try:
+                available = await edge_tts.list_voices()
+            except Exception as exc:
+                raise RuntimeError("មិនអាចភ្ជាប់ Edge-TTS ដើម្បីពិនិត្យសំឡេងបាន៖ " + str(exc))
+
+            khmer_voices = [
+                v for v in available
+                if str(v.get("Locale", "")).lower() == "km-kh"
+                and "Neural" in str(v.get("Name", ""))
+            ]
+            preferred = [voice_name]
+            if payload.voice == "male":
+                preferred += [v["Name"] for v in khmer_voices if v.get("Gender") == "Male"]
+            else:
+                preferred += [v["Name"] for v in khmer_voices if v.get("Gender") == "Female"]
+            preferred += [v["Name"] for v in khmer_voices]
+            # Preserve order and remove duplicate voice names.
+            candidates = list(dict.fromkeys(preferred))
+            if not khmer_voices:
+                raise RuntimeError(
+                    "Edge-TTS មិនបានផ្ដល់សំឡេង Khmer (km-KH) នៅពេលនេះទេ។ "
+                    "សូមសាកល្បងម្ដងទៀតពេលសេវាសំឡេងដំណើរការ។"
+                )
+
+            semaphore = asyncio.Semaphore(1)
             async def one(text, path):
+                clean = " ".join(str(text).replace("\\x00", " ").split()).strip()
+                if not clean:
+                    raise RuntimeError("អត្ថបទខ្មែរទទេ មិនអាចបង្កើតសំឡេងបាន")
+                last_error = None
                 async with semaphore:
-                    await edge_tts.Communicate(text, voice_name).save(str(path))
-            await asyncio.gather(*(one(text, path) for text, path in audio_tasks))
+                    for voice in candidates:
+                        for attempt in range(2):
+                            try:
+                                path.unlink(missing_ok=True)
+                                await edge_tts.Communicate(
+                                    clean, voice, rate="+0%", volume="+0%"
+                                ).save(str(path))
+                                if path.is_file() and path.stat().st_size > 1024:
+                                    return voice
+                                last_error = "Edge-TTS បានបញ្ចប់ ប៉ុន្តែគ្មានទិន្នន័យសំឡេង"
+                            except Exception as exc:
+                                last_error = str(exc)
+                            await asyncio.sleep(0.8 * (attempt + 1))
+                raise RuntimeError(
+                    "បង្កើតសំឡេងខ្មែរមិនបាន។ បានសាកល្បងសំឡេង Khmer ដែលមានទាំងអស់។ "
+                    + str(last_error)
+                )
+
+            # Sequential requests reduce throttling and empty-audio failures.
+            for text, path in audio_tasks:
+                await one(text, path)
 
         asyncio.run(make_tts_batch())
         if not audio_inputs:
