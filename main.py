@@ -575,7 +575,7 @@ def process_video(payload: ProcessRequest, job_id=None):
                 clean_caption = str(caption).replace("\\\\", r"\\\\").replace("{", r"\\{").replace("}", r"\\}")
                 af.write(
                     f"Dialogue: 0,{ass_time(seg['start'])},{ass_time(seg['end'])},"
-                    f"Khmer,,0,0,0,,{{\\\\an5\\\\pos({px},{py})}}{clean_caption}\n"
+                    f"Khmer,,0,0,0,,{{\\an5\\pos({px},{py})}}{clean_caption}\n"
                 )
 
         output_name = "khmer_" + uuid.uuid4().hex + ".mp4"
