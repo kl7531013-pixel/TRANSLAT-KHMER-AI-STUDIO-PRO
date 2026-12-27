@@ -26,9 +26,30 @@ MAX_FILE_SIZE = int(os.getenv("MAX_UPLOAD_MB", "500")) * 1024 * 1024
 CHUNK_SIZE = 1024 * 1024
 ALLOWED_EXTENSIONS = {".mp4", ".mov", ".mkv", ".webm"}
 
-app = FastAPI(title="TRANSLAT KHMER AI STUDIO PRO", version="2.0.0")
-app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_credentials=False,
-                   allow_methods=["*"], allow_headers=["*"])
+app = FastAPI(title="TRANSLAT KHMER AI STUDIO PRO", version="2.1.0")
+# Same-origin is the default. Add trusted external frontends through CORS_ALLOW_ORIGINS.
+_ALLOWED_ORIGINS = [x.strip() for x in os.getenv(
+    "CORS_ALLOW_ORIGINS",
+    "https://translat-khmer-ai-studio-pro.onrender.com"
+).split(",") if x.strip()]
+app.add_middleware(CORSMiddleware, allow_origins=_ALLOWED_ORIGINS, allow_credentials=False,
+                   allow_methods=["GET", "POST", "OPTIONS"], allow_headers=["Content-Type", "Authorization"])
+
+@app.middleware("http")
+async def security_headers(request, call_next):
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; "
+        "font-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+    )
+    if request.url.scheme == "https" or request.headers.get("x-forwarded-proto") == "https":
+        response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+    return response
 app.mount("/outputs", StaticFiles(directory=str(OUTPUT_DIR)), name="outputs")
 
 @app.get("/", include_in_schema=False)
@@ -39,6 +60,22 @@ async def home():
 @app.get("/health")
 async def health():
     return {"success": True, "status": "healthy"}
+
+@app.get("/api/security/status")
+async def security_status():
+    return {
+        "success": True,
+        "security_headers": "enabled",
+        "cors_mode": "allowlist",
+        "intrusion_detection": "application_events_only",
+        "device_wide_detection": False,
+        "note": "This service can log and protect its own API; it cannot inspect the whole Android device."
+    }
+
+@app.get("/api/network-check")
+async def network_check():
+    return {"success": True, "server": "online", "timestamp": __import__("time").time()}
+
 
 def gemini_keys():
     names = ["GEMINI_API_KEY"] + [f"GEMINI_API_KEY_{i}" for i in range(1, 7)]
