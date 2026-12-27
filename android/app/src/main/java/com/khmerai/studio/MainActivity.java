@@ -22,7 +22,9 @@ import android.widget.Toast;
 public class MainActivity extends Activity {
     private WebView webView;
     private TextView networkStatus;
-    private ValueCallback<android.net.Uri[]> uploadCallback;\n    private static final int FILE_CHOOSER_REQUEST = 412;\n    private ConnectivityManager connectivity;
+    private ValueCallback<android.net.Uri[]> uploadCallback;
+    private static final int FILE_CHOOSER_REQUEST = 412;
+    private ConnectivityManager connectivity;
     private ConnectivityManager.NetworkCallback networkCallback;
 
     @Override public void onCreate(Bundle state) {
@@ -38,7 +40,16 @@ public class MainActivity extends Activity {
         settings.setCacheMode(WebSettings.LOAD_DEFAULT);
         webView.setBackgroundColor(Color.rgb(9,13,24));
         webView.setWebViewClient(new WebViewClient());
-        webView.setWebChromeClient(new WebChromeClient() {\n            @Override public boolean onShowFileChooser(WebView view, ValueCallback<android.net.Uri[]> callback, FileChooserParams params) {\n                if (uploadCallback != null) uploadCallback.onReceiveValue(null);\n                uploadCallback = callback;\n                Intent intent = params.createIntent();\n                try { startActivityForResult(intent, FILE_CHOOSER_REQUEST); }\n                catch (Exception e) { uploadCallback = null; callback.onReceiveValue(null); return false; }\n                return true;\n            }\n        });
+        webView.setWebChromeClient(new WebChromeClient() {
+            @Override public boolean onShowFileChooser(WebView view, ValueCallback<android.net.Uri[]> callback, FileChooserParams params) {
+                if (uploadCallback != null) uploadCallback.onReceiveValue(null);
+                uploadCallback = callback;
+                Intent intent = params.createIntent();
+                try { startActivityForResult(intent, FILE_CHOOSER_REQUEST); }
+                catch (Exception e) { uploadCallback = null; callback.onReceiveValue(null); return false; }
+                return true;
+            }
+        });
         root.addView(webView, new FrameLayout.LayoutParams(-1,-1));
 
         networkStatus = new TextView(this);
@@ -75,7 +86,16 @@ public class MainActivity extends Activity {
         connectivity.registerDefaultNetworkCallback(networkCallback);
     }
 
-    @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {\n        super.onActivityResult(requestCode, resultCode, data);\n        if (requestCode == FILE_CHOOSER_REQUEST && uploadCallback != null) {\n            android.net.Uri[] result = (resultCode == RESULT_OK && data != null) ? FileChooserParams.parseResult(resultCode, data) : null;\n            uploadCallback.onReceiveValue(result);\n            uploadCallback = null;\n        }\n    }\n\n    @Override public void onBackPressed() {
+    @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == FILE_CHOOSER_REQUEST && uploadCallback != null) {
+            android.net.Uri[] result = (resultCode == RESULT_OK && data != null) ? FileChooserParams.parseResult(resultCode, data) : null;
+            uploadCallback.onReceiveValue(result);
+            uploadCallback = null;
+        }
+    }
+
+    @Override public void onBackPressed() {
         if (webView != null && webView.canGoBack()) webView.goBack();
         else super.onBackPressed();
     }
