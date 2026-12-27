@@ -1,5 +1,6 @@
 import threading
 import asyncio
+import base64
 import json
 import mimetypes
 import os
@@ -84,13 +85,7 @@ def gemini_translate(text, source="auto"):
     raise RuntimeError("Gemini keys/models failed: " + last)
 
 def gemini_translate_many(texts, source="auto"):
-    """Translate several short speech segments concurrently while preserving order."""
-    from concurrent.futures import ThreadPoolExecutor
-    if len(texts) <= 1:
-        return [gemini_translate(t, source) for t in texts]
-    workers = min(3, len(texts))
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        return list(pool.map(lambda item: gemini_translate(item, source), texts))
+    return [gemini_translate(t, source) for t in texts]
 
 @app.get("/api/status")
 async def api_status():
@@ -98,15 +93,8 @@ async def api_status():
     return {"success": True, "backend": "running", "upload": "ready",
             "ffmpeg": "installed" if shutil.which("ffmpeg") else "not_installed",
             "ai_translation": "ready" if keys else "missing_api_key",
-            "whisper": "available" if _whisper_available() else "not_loaded",
+            "speech_to_text": "gemini_audio",
             "khmer_tts": "edge_tts"}
-
-def _whisper_available():
-    try:
-        import faster_whisper
-        return True
-    except Exception:
-        return False
 
 @app.get("/api/ai/status")
 async def ai_status():
@@ -205,165 +193,163 @@ def srt_time(seconds):
     s, ms = divmod(ms, 1000)
     return f"{h:02}:{m:02}:{s:02},{ms:03}"
 
+def gemini_transcribe_audio(audio_path: Path, source="auto"):
+    audio_data = base64.b64encode(audio_path.read_bytes()).decode("ascii")
+    prompt = (
+        "Transcribe spoken dialogue and return ONLY JSON: "
+        '{"language":"English","segments":[{"start":0.0,"end":3.0,"text":"spoken words"}]}. '
+        "Timestamps are seconds relative to this audio clip. Keep each utterance separate. "
+        "Do not summarize or translate. Source language: " + source
+    )
+    models = list(dict.fromkeys([os.getenv("GEMINI_TRANSCRIBE_MODEL", "gemini-3.5-transcribe").strip(),
+                                 "gemini-3.5-flash"]))
+    last = "Gemini transcription failed"
+    for model in models:
+        url = "https://generativelanguage.googleapis.com/v1beta/models/" + model + ":generateContent"
+        for key in gemini_keys():
+            try:
+                response = requests.post(url, headers={"x-goog-api-key": key},
+                    json={"contents": [{"parts": [{"text": prompt},
+                        {"inline_data": {"mime_type": "audio/mpeg", "data": audio_data}}]}],
+                        "generationConfig": {"responseMimeType": "application/json", "maxOutputTokens": 8192}},
+                    timeout=240)
+                if response.status_code == 404:
+                    last = "Model unavailable: " + model
+                    break
+                if response.status_code in (401, 403, 429, 500, 502, 503, 504):
+                    last = "Gemini HTTP " + str(response.status_code)
+                    continue
+                response.raise_for_status()
+                candidates = response.json().get("candidates", [])
+                raw = "".join(x.get("text", "") for x in candidates[0].get("content", {}).get("parts", []))
+                data = json.loads(raw.strip())
+                rows = data.get("segments", [])
+                result = []
+                for row in rows:
+                    text = str(row.get("text", "")).strip()
+                    start = max(0.0, float(row.get("start", 0)))
+                    end = max(start + 0.1, float(row.get("end", start + 2)))
+                    if text:
+                        result.append({"start": start, "end": end, "text": text})
+                return result, data.get("language", source)
+            except Exception as exc:
+                last = str(exc)
+    raise RuntimeError("Gemini audio transcription failed: " + last)
+
+
+def media_duration(path: Path) -> float:
+    value = run_cmd(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                     "-of", "default=noprint_wrappers=1:nokey=1", str(path)]).strip()
+    return float(value)
+
+
 def process_video(payload: ProcessRequest):
-    if not shutil.which("ffmpeg"):
-        raise RuntimeError("FFmpeg មិនទាន់ដំឡើងនៅ Server")
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        raise RuntimeError("FFmpeg/FFprobe មិនទាន់ដំឡើងនៅ Server")
     source = Path(payload.filename).name
     src = UPLOAD_DIR / source
     if source != payload.filename or not src.is_file():
         raise RuntimeError("រកមិនឃើញវីដេអូដើម")
     if not gemini_keys():
         raise RuntimeError("សូមកំណត់ GEMINI_API_KEY នៅ Render Environment")
-    try:
-        from faster_whisper import WhisperModel
-    except Exception as e:
-        raise RuntimeError("Whisper មិនអាចដំណើរការបាន៖ " + str(e))
-    try:
-        import edge_tts
-    except Exception as e:
-        raise RuntimeError("edge-tts មិនអាចដំណើរការបាន៖ " + str(e))
-
-    global _WHISPER_MODEL
-    model_size = os.getenv("WHISPER_MODEL", "tiny")
-    compute = os.getenv("WHISPER_COMPUTE_TYPE", "int8")
-    if _WHISPER_MODEL is None:
-        with _WHISPER_LOCK:
-            if _WHISPER_MODEL is None:
-                _WHISPER_MODEL = WhisperModel(model_size, device="cpu", compute_type=compute,
-                                              download_root=str(BASE_DIR / "models"))
-    model = _WHISPER_MODEL
+    import edge_tts
     with tempfile.TemporaryDirectory(dir=str(BASE_DIR)) as td:
         work = Path(td)
-        wav = work / "source.wav"
-        run_cmd(["ffmpeg", "-y", "-i", str(src), "-vn", "-ac", "1", "-ar", "16000",
-                 "-c:a", "pcm_s16le", str(wav)])
-        segments, info = model.transcribe(str(wav), vad_filter=True, beam_size=1)
-        segments = list(segments)
+        duration = media_duration(src)
+        chunk_seconds = max(60, min(600, int(payload.segment_minutes) * 60))
+        segments = []
+        language = payload.source_language
+        for offset in range(0, int(duration) + 1, chunk_seconds):
+            length = min(chunk_seconds, duration - offset)
+            if length <= 0:
+                break
+            audio = work / ("audio_" + str(offset) + ".mp3")
+            run_cmd(["ffmpeg", "-y", "-ss", str(offset), "-i", str(src), "-t", str(length),
+                     "-vn", "-ac", "1", "-ar", "16000", "-b:a", "48k", str(audio)])
+            if audio.exists() and audio.stat().st_size > 256:
+                found, detected = gemini_transcribe_audio(audio, payload.source_language)
+                if language == "auto" and detected:
+                    language = detected
+                for row in found:
+                    row["start"] += offset
+                    row["end"] += offset
+                    segments.append(row)
+            audio.unlink(missing_ok=True)
+        segments.sort(key=lambda x: x["start"])
         if not segments:
             raise RuntimeError("មិនបានរកឃើញសំឡេងនិយាយក្នុងវីដេអូ")
+        translated = gemini_translate_many([x["text"] for x in segments], language)
         srt = work / "khmer.srt"
-        voice_name = ("km-KH-PisethNeural" if payload.voice == "male" else "km-KH-SreymomNeural")
-        valid_segments = [seg for seg in segments if seg.text.strip()]
-        source_texts = [seg.text.strip() for seg in valid_segments]
-        language = payload.source_language if payload.source_language != "auto" else (info.language or "auto")
-
-        # Run a small number of translation requests in parallel; keep original segment order.
-        translated_texts = gemini_translate_many(source_texts, language)
-        audio_inputs = []
-        audio_tasks = []
         with srt.open("w", encoding="utf-8") as sf:
-            for i, (seg, translated) in enumerate(zip(valid_segments, translated_texts)):
-                sf.write(f"{i+1}\n{srt_time(seg.start)} --> {srt_time(seg.end)}\n{translated}\n\n")
-                mp3 = work / f"voice_{i:05}.mp3"
-                audio_inputs.append((float(seg.start), mp3))
-                audio_tasks.append((translated, mp3))
-
-        async def make_tts_batch():
-            # Discover voices at runtime: Edge-TTS voice availability can change.
-            try:
-                available = await edge_tts.list_voices()
-            except Exception:
-                # Voice discovery is optional: Google TTS fallback can still work.
-                available = []
-
-            khmer_voices = [
-                v for v in available
-                if str(v.get("Locale", "")).lower() == "km-kh"
-                and "Neural" in str(v.get("Name", ""))
-            ]
-            preferred = [voice_name]
-            if payload.voice == "male":
-                preferred += [v["Name"] for v in khmer_voices if v.get("Gender") == "Male"]
-            else:
-                preferred += [v["Name"] for v in khmer_voices if v.get("Gender") == "Female"]
-            preferred += [v["Name"] for v in khmer_voices]
-            # Preserve order and remove duplicate voice names.
-            candidates = list(dict.fromkeys(preferred))
-            # Do not stop here when Edge has no Khmer voices. The per-segment
-            # Google TTS fallback below is specifically intended for this case.
-            semaphore = asyncio.Semaphore(1)
-            used_voices = []
-            async def one(text, path):
-                clean = " ".join(str(text).replace("\\x00", " ").replace("\x00", " ").split()).strip()
-                if not clean:
-                    raise RuntimeError("អត្ថបទខ្មែរទទេ មិនអាចបង្កើតសំឡេងបាន")
-                last_error = None
-                async with semaphore:
-                    for voice in candidates:
-                        for attempt in range(2):
-                            try:
-                                path.unlink(missing_ok=True)
-                                await edge_tts.Communicate(
-                                    clean, voice, rate="+0%", volume="+0%"
-                                ).save(str(path))
-                                if path.is_file() and path.stat().st_size > 1024:
-                                    used_voices.append(voice)
-                                    return voice
-                                last_error = "Edge-TTS បានបញ្ចប់ ប៉ុន្តែគ្មានទិន្នន័យសំឡេង"
-                            except Exception as exc:
-                                last_error = str(exc)
-                            await asyncio.sleep(0.8 * (attempt + 1))
-                # Free fallback: Google Translate TTS supports Khmer even when
-                # Microsoft Edge neural voices return an empty audio stream.
+            for i, (seg, text) in enumerate(zip(segments, translated), 1):
+                sf.write(str(i) + "\n" + srt_time(seg["start"]) + " --> " + srt_time(seg["end"]) + "\n" + text + "\n\n")
+        try:
+            available = asyncio.run(edge_tts.list_voices())
+        except Exception:
+            available = []
+        voice_name = "km-KH-PisethNeural" if payload.voice == "male" else "km-KH-SreymomNeural"
+        gender = "Male" if payload.voice == "male" else "Female"
+        voices = [voice_name] + [v["Name"] for v in available if v.get("Locale") == "km-KH" and v.get("Gender") == gender]
+        playlist = []
+        used_voice = voice_name
+        if segments[0]["start"] > 0.05:
+            silence = work / "silence.mp3"
+            run_cmd(["ffmpeg", "-y", "-f", "lavfi", "-i", "anullsrc=r=24000:cl=mono",
+                     "-t", str(segments[0]["start"]), "-c:a", "libmp3lame", "-b:a", "48k", str(silence)])
+            playlist.append(silence)
+        for i, text in enumerate(translated):
+            raw = work / ("raw_" + str(i) + ".mp3")
+            clean = " ".join(text.split())
+            made = False
+            for voice in list(dict.fromkeys(voices)):
                 try:
-                    from gtts import gTTS
-                    path.unlink(missing_ok=True)
-                    await asyncio.to_thread(gTTS(text=clean, lang="km", slow=False).save, str(path))
-                    if path.is_file() and path.stat().st_size > 512:
-                        used_voices.append("Google Translate TTS (km)")
-                        return "Google Translate TTS (km)"
-                except Exception as fallback_exc:
-                    last_error = f"Edge-TTS: {last_error}; Google TTS: {fallback_exc}"
-                raise RuntimeError(
-                    "បង្កើតសំឡេងខ្មែរមិនបាន។ Edge-TTS និង Google TTS សុទ្ធតែបរាជ័យ។ "
-                    + str(last_error)
-                )
-
-            # Sequential requests reduce throttling and empty-audio failures.
-            for text, path in audio_tasks:
-                await one(text, path)
-            return used_voices
-
-        used_voices = asyncio.run(make_tts_batch())
-        if not audio_inputs:
-            raise RuntimeError("មិនមានសំឡេងខ្មែរដែលអាចបង្កើតបាន")
-        mix = work / "khmer_audio.m4a"
-        cmd = ["ffmpeg", "-y"]
-        for _, mp3 in audio_inputs:
-            cmd += ["-i", str(mp3)]
-        filters = []
-        labels = []
-        for i, (start, _) in enumerate(audio_inputs):
-            delay = max(0, int(start * 1000))
-            filters.append(f"[{i}:a]adelay={delay}|{delay},volume=1.0[a{i}]")
-            labels.append(f"[a{i}]")
-        filters.append("".join(labels) + f"amix=inputs={len(labels)}:duration=longest:dropout_transition=0,alimiter=limit=0.95[mix]")
-        cmd += ["-filter_complex", ";".join(filters), "-map", "[mix]", "-c:a", "aac", "-b:a", "128k", str(mix)]
-        run_cmd(cmd)
-        output_name = f"khmer_{uuid.uuid4().hex}.mp4"
+                    asyncio.run(edge_tts.Communicate(clean, voice, rate="+0%", volume="+0%").save(str(raw)))
+                    if raw.exists() and raw.stat().st_size > 512:
+                        used_voice = voice
+                        made = True
+                        break
+                except Exception:
+                    pass
+            if not made:
+                from gtts import gTTS
+                asyncio.run(asyncio.to_thread(gTTS(text=clean, lang="km").save, str(raw)))
+                if not raw.exists() or raw.stat().st_size < 256:
+                    raise RuntimeError("បង្កើតសំឡេងខ្មែរមិនបាន")
+                used_voice = "Google Translate TTS (km)"
+            next_start = segments[i + 1]["start"] if i + 1 < len(segments) else duration
+            slot = max(0.25, next_start - segments[i]["start"])
+            raw_duration = media_duration(raw)
+            tempo = max(1.0, min(1.6, raw_duration / slot))
+            slot_file = work / ("slot_" + str(i) + ".mp3")
+            run_cmd(["ffmpeg", "-y", "-i", str(raw), "-af",
+                     "atempo=" + str(tempo) + ",apad,atrim=duration=" + str(slot),
+                     "-ac", "1", "-ar", "24000", "-c:a", "libmp3lame", "-b:a", "48k", str(slot_file)])
+            playlist.append(slot_file)
+            raw.unlink(missing_ok=True)
+        concat = work / "audio_list.txt"
+        with concat.open("w", encoding="utf-8") as cf:
+            for item in playlist:
+                cf.write("file '" + str(item).replace("'", "'\\''") + "'\n")
+        dubbed = work / "dubbed.mp3"
+        run_cmd(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(concat), "-c", "copy", str(dubbed)])
+        output_name = "khmer_" + uuid.uuid4().hex + ".mp4"
         output = OUTPUT_DIR / output_name
-        vf = []
-        if srt.is_file():
-            srt_escaped = str(srt).replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
-            vf.append(f"subtitles='{srt_escaped}':charenc=UTF-8:force_style='FontName=Noto Sans Khmer,FontSize=22,Outline=2,Shadow=1,Alignment=2,MarginV=55'")
+        srt_path = str(srt).replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
+        vf = ["scale=720:1280:force_original_aspect_ratio=increase", "crop=720:1280",
+              "subtitles='" + srt_path + "':charenc=UTF-8:force_style='FontName=Noto Sans Khmer,FontSize=22,Outline=2,Shadow=1,Alignment=2,MarginV=55'"]
         if payload.title.strip():
             title = payload.title.replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'").replace("%", "\\%")
-            vf.append(f"drawtext=text='{title}':fontfile=/usr/share/fonts/truetype/noto/NotoSansKhmer-Regular.ttf:fontcolor=white:fontsize=30:borderw=3:x=(w-text_w)/2:y=h*0.05")
+            vf.append("drawtext=text='" + title + "':fontfile=/usr/share/fonts/truetype/noto/NotoSansKhmer-Regular.ttf:fontcolor=white:fontsize=30:borderw=3:x=(w-text_w)/2:y=h*0.05")
         if payload.ticker.strip():
             ticker = payload.ticker.replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'").replace("%", "\\%")
-            vf.append(f"drawtext=text='{ticker}':fontfile=/usr/share/fonts/truetype/noto/NotoSansKhmer-Regular.ttf:fontcolor=white:fontsize=22:borderw=2:x=w-mod(t*100\,w+text_w):y=h*0.90")
-        filters_video = ",".join(["scale=1080:1920:force_original_aspect_ratio=increase", "crop=1080:1920"] + vf)
-        run_cmd(["ffmpeg", "-y", "-i", str(src), "-i", str(mix), "-vf", filters_video,
+            vf.append("drawtext=text='" + ticker + "':fontfile=/usr/share/fonts/truetype/noto/NotoSansKhmer-Regular.ttf:fontcolor=white:fontsize=22:borderw=2:x=w-mod(t*100\\,w+text_w):y=h*0.90")
+        run_cmd(["ffmpeg", "-y", "-i", str(src), "-i", str(dubbed), "-vf", ",".join(vf),
                  "-map", "0:v:0", "-map", "1:a:0", "-c:v", "libx264", "-preset", "ultrafast",
-                 "-crf", "25", "-c:a", "aac", "-b:a", "128k", "-shortest", "-movflags", "+faststart", str(output)])
-        return {"success": True, "filename": output_name, "url": f"/outputs/{output_name}",
-                "segments": len(audio_inputs), "detected_language": info.language,
-                "voice": (used_voices[0] if used_voices else voice_name),
+                 "-threads", "1", "-crf", "27", "-c:a", "aac", "-b:a", "96k",
+                 "-shortest", "-movflags", "+faststart", str(output)])
+        return {"success": True, "filename": output_name, "url": "/outputs/" + output_name,
+                "segments": len(segments), "detected_language": language, "voice": used_voice,
                 "message": "វីដេអូបកប្រែរួចរាល់"}
-
-# Reuse the speech model between jobs to avoid repeated model loading.
-_WHISPER_MODEL = None
-_WHISPER_LOCK = threading.Lock()
 
 # Long-running work is kept in a lightweight in-process job registry.
 # For production scale, move this registry to Redis/Celery and use a persistent worker.
