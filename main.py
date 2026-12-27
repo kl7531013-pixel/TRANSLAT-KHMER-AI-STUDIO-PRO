@@ -284,8 +284,15 @@ def media_duration(path: Path) -> float:
 
 
 
+def video_dimensions(path: Path):
+    raw = run_cmd(["ffprobe", "-v", "error", "-select_streams", "v:0",
+                   "-show_entries", "stream=width,height", "-of", "csv=s=x:p=0", str(path)]).strip()
+    width, height = raw.split("x", 1)
+    return int(width), int(height)
+
+
 def detect_text_regions(video_path: Path, duration: float, interval: float, job_id=None):
-    """Detect complete English/CJK text lines and track their boxes across nearby frames."""
+    """Detect text lines on the full frame and return boxes in original video pixels."""
     import cv2
     import pytesseract
     from pytesseract import Output
@@ -293,9 +300,9 @@ def detect_text_regions(video_path: Path, duration: float, interval: float, job_
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
         raise RuntimeError("មិនអាចបើកវីដេអូសម្រាប់ស្កេន OCR បាន")
-    interval = max(0.75, min(4.0, float(interval)))
+    interval = max(0.35, min(2.0, float(interval)))
     sample_times = []
-    t = 0.15
+    t = 0.12
     while t < duration:
         sample_times.append(t)
         t += interval
@@ -307,20 +314,15 @@ def detect_text_regions(video_path: Path, duration: float, interval: float, job_
             if not ok or frame is None:
                 continue
             h, w = frame.shape[:2]
-            scale = max(540.0 / w, 960.0 / h)
-            nw, nh = int(round(w * scale)), int(round(h * scale))
-            frame = cv2.resize(frame, (nw, nh), interpolation=cv2.INTER_AREA)
-            x0, y0 = max(0, (nw - 540) // 2), max(0, (nh - 960) // 2)
-            frame = frame[y0:y0 + 960, x0:x0 + 540]
+            scale = min(1.0, 900.0 / w, 1600.0 / h)
+            nw, nh = max(1, int(round(w * scale))), max(1, int(round(h * scale)))
+            if (nw, nh) != (w, h):
+                frame = cv2.resize(frame, (nw, nh), interpolation=cv2.INTER_AREA)
             rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
             data = pytesseract.image_to_data(
-                rgb,
-                lang=os.getenv("OCR_LANGS", "eng+chi_sim+chi_tra"),
-                config="--oem 1 --psm 11",
-                output_type=Output.DICT
+                rgb, lang=os.getenv("OCR_LANGS", "eng+chi_sim+chi_tra"),
+                config="--oem 1 --psm 11", output_type=Output.DICT
             )
-
-            # Tesseract returns individual words; union words on the same visual line.
             lines = {}
             count = len(data.get("text", []))
             for j in range(count):
@@ -333,79 +335,105 @@ def detect_text_regions(video_path: Path, duration: float, interval: float, job_
                     continue
                 if not any(ch.isalnum() or ord(ch) > 127 for ch in word):
                     continue
-                key = (
-                    data.get("page_num", [0] * count)[j],
-                    data.get("block_num", [0] * count)[j],
-                    data.get("par_num", [0] * count)[j],
-                    data.get("line_num", [j] * count)[j],
-                )
+                key = (data["page_num"][j], data["block_num"][j],
+                       data["par_num"][j], data["line_num"][j])
                 x, y = int(data["left"][j]), int(data["top"][j])
-                right = x + int(data["width"][j])
-                bottom = y + int(data["height"][j])
+                right, bottom = x + int(data["width"][j]), y + int(data["height"][j])
                 if key not in lines:
                     lines[key] = [x, y, right, bottom, confidence, 1]
                 else:
-                    box = lines[key]
-                    box[0] = min(box[0], x)
-                    box[1] = min(box[1], y)
-                    box[2] = max(box[2], right)
-                    box[3] = max(box[3], bottom)
-                    box[4] += confidence
-                    box[5] += 1
-
-            start = max(0.0, stamp - interval * 0.60)
-            end = min(duration, stamp + interval * 0.60)
-            for left, top, right, bottom, confidence_sum, words in lines.values():
-                if confidence_sum / max(1, words) < 30:
+                    b = lines[key]
+                    b[0], b[1] = min(b[0], x), min(b[1], y)
+                    b[2], b[3] = max(b[2], right), max(b[3], bottom)
+                    b[4] += confidence
+                    b[5] += 1
+            # A sample represents a short interval around its timestamp.
+            span = min(interval * 0.65, 0.8)
+            start_t, end_t = max(0.0, stamp - span), min(duration, stamp + span)
+            sx, sy = w / float(nw), h / float(nh)
+            for left, top, right, bottom, conf_sum, words in lines.values():
+                if conf_sum / max(1, words) < 30:
                     continue
-                # Convert from the 540x960 OCR canvas to the 720x1280 render canvas.
-                x = max(0, int(left * 720 / 540) - 14)
-                y = max(0, int(top * 1280 / 960) - 10)
-                r = min(720, int(right * 720 / 540) + 14)
-                bot = min(1280, int(bottom * 1280 / 960) + 10)
+                x = max(0, int(left * sx) - 12)
+                y = max(0, int(top * sy) - 9)
+                r = min(w, int(right * sx) + 12)
+                bot = min(h, int(bottom * sy) + 9)
                 if r - x >= 18 and bot - y >= 12:
-                    detections.append({
-                        "x": x, "y": y, "w": r - x, "h": bot - y,
-                        "start": start, "end": end
-                    })
+                    detections.append({"x": x, "y": y, "w": r-x, "h": bot-y,
+                                       "start": start_t, "end": end_t})
             if job_id:
                 update_job(job_id, 49 + 8 * (index + 1) / max(1, len(sample_times)),
-                           f"កំពុងស្កេនអក្សរដើមដោយ OCR {index + 1}/{len(sample_times)}")
+                           f"កំពុងស្កេនអក្សរដើមដោយ OCR {index+1}/{len(sample_times)}")
     finally:
         cap.release()
 
-    # Join detections on the same subtitle/title line across adjacent samples.
+    # Merge repeated detections on the same text line, but never merge separate rows.
     merged = []
     for item in sorted(detections, key=lambda r: (r["start"], r["y"], r["x"])):
         match = None
-        item_cy = item["y"] + item["h"] / 2
-        for old in reversed(merged[-200:]):
-            if item["start"] > old["end"] + interval * 0.35:
+        cy = item["y"] + item["h"] / 2
+        for old in reversed(merged[-250:]):
+            if item["start"] > old["end"] + interval * 0.25:
                 break
             old_cy = old["y"] + old["h"] / 2
-            vertical_overlap = max(
-                0, min(item["y"] + item["h"], old["y"] + old["h"]) -
-                max(item["y"], old["y"])
-            )
-            overlap_ratio = vertical_overlap / max(1, min(item["h"], old["h"]))
-            center_close = abs(item_cy - old_cy) <= max(18, 0.65 * max(item["h"], old["h"]))
-            if overlap_ratio >= 0.30 or center_close:
+            overlap = max(0, min(item["y"]+item["h"], old["y"]+old["h"]) -
+                          max(item["y"], old["y"]))
+            ratio = overlap / max(1, min(item["h"], old["h"]))
+            if ratio >= 0.45 or abs(cy-old_cy) <= max(10, 0.35*max(item["h"],old["h"])):
                 match = old
                 break
         if match is None:
             merged.append(dict(item))
         else:
-            left = min(match["x"], item["x"])
-            top = min(match["y"], item["y"])
-            right = max(match["x"] + match["w"], item["x"] + item["w"])
-            bottom = max(match["y"] + match["h"], item["y"] + item["h"])
-            match.update({
-                "x": left, "y": top, "w": right - left, "h": bottom - top,
-                "start": min(match["start"], item["start"]),
-                "end": max(match["end"], item["end"])
-            })
-    return merged[:200]
+            left, top = min(match["x"],item["x"]), min(match["y"],item["y"])
+            right = max(match["x"]+match["w"], item["x"]+item["w"])
+            bottom = max(match["y"]+match["h"], item["y"]+item["h"])
+            match.update({"x":left,"y":top,"w":right-left,"h":bottom-top,
+                          "start":min(match["start"],item["start"]),
+                          "end":max(match["end"],item["end"])})
+    return merged[:100]
 
+
+def build_video_filter(payload, subtitle_path, title, regions, width, height):
+    """Build an FFmpeg graph that blurs detected text boxes, then burns Khmer ASS."""
+    def esc(value):
+        return str(value).replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'").replace(",", "\\,")
+    active = []
+    for r in regions[:100]:
+        x = max(0, min(width-2, int(r["x"])))
+        y = max(0, min(height-2, int(r["y"])))
+        w = max(2, min(width-x, int(r["w"])))
+        h = max(2, min(height-y, int(r["h"])))
+        # FFmpeg crop dimensions are rounded down to even values for H.264.
+        w, h = max(2, w - w % 2), max(2, h - h % 2)
+        if w >= 18 and h >= 12:
+            active.append((x, y, w, h, max(0.0,float(r["start"])), max(0.0,float(r["end"]))))
+    filters = []
+    if active:
+        labels = "".join(f"[src{i}]" for i in range(len(active)))
+        filters.append(f"[0:v]split={len(active)+1}[base]{labels}")
+        current = "base"
+        for i, (x,y,w,h,start_t,end_t) in enumerate(active):
+            blurred = f"blur{i}"
+            out = f"v{i}"
+            filters.append(
+                f"[src{i}]crop={w}:{h}:{x}:{y},boxblur=luma_radius=18:luma_power=2[{blurred}]"
+            )
+            filters.append(
+                f"[{current}][{blurred}]overlay={x}:{y}:"
+                f"enable='between(t,{start_t:.3f},{end_t:.3f})'[{out}]"
+            )
+            current = out
+        filters.append(
+            f"[{current}]subtitles=filename='{esc(subtitle_path)}':"
+            f"fontsdir='/usr/share/fonts/truetype/noto'[vout]"
+        )
+    else:
+        filters.append(
+            f"[0:v]subtitles=filename='{esc(subtitle_path)}':"
+            f"fontsdir='/usr/share/fonts/truetype/noto'[vout]"
+        )
+    return ";".join(filters)
 
 def resolve_khmer_font():
     """Find an installed Khmer font instead of assuming one fixed Debian font path."""
@@ -471,6 +499,7 @@ def process_video(payload: ProcessRequest, job_id=None):
         auto_title = payload.title.strip() or generate_khmer_title(translated)
         update_job(job_id, 48, "កំពុងរៀបចំអក្សរខ្មែរ...")
         subtitle_file = work / "khmer.ass"
+        video_width, video_height = video_dimensions(src)
         try:
             available = asyncio.run(edge_tts.list_voices())
         except Exception:
@@ -544,7 +573,7 @@ def process_video(payload: ProcessRequest, job_id=None):
                 "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, "
                 "ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
                 "Alignment, MarginL, MarginR, MarginV, Encoding\n"
-                "Style: Khmer,Noto Sans Khmer,20,&H00FFFFFF,&H000000FF,&H00101010,"
+                f"Style: Khmer,Noto Sans Khmer,{max(24, int(video_height * 0.028))},&H00FFFFFF,&H000000FF,&H00101010,"
                 "&H80000000,0,0,0,0,100,100,0,0,1,2,1,5,18,18,18,1\n\n"
                 "[Events]\n"
                 "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
@@ -557,7 +586,7 @@ def process_video(payload: ProcessRequest, job_id=None):
                     px = max(40, min(680, int(region["x"] + region["w"] / 2)))
                     py = max(40, min(1240, int(region["y"] + region["h"] / 2)))
                 else:
-                    px, py = 360, 1190
+                    px, py = video_width // 2, int(video_height * 0.90)
                 clean_caption = str(caption).replace("\\\\", r"\\\\").replace("{", r"\\{").replace("}", r"\\}")
                 af.write(
                     f"Dialogue: 0,{ass_time(seg['start'])},{ass_time(seg['end'])},"
@@ -567,7 +596,7 @@ def process_video(payload: ProcessRequest, job_id=None):
         output_name = "khmer_" + uuid.uuid4().hex + ".mp4"
         output = OUTPUT_DIR / output_name
         srt_path = str(subtitle_file).replace("\\", "/")
-        filter_graph = build_video_filter(payload, srt_path, auto_title, regions)
+        filter_graph = build_video_filter(payload, srt_path, auto_title, regions, video_width, video_height)
         update_job(job_id, 90, "កំពុងព្រិលបិទអក្សរដើម ដាក់ Subtitle ខ្មែរ និង Export...")
         cmd = [
             "ffmpeg", "-y", "-filter_complex_threads", "1", "-i", str(src), "-i", str(dubbed),
