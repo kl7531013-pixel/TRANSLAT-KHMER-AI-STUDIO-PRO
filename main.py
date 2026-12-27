@@ -1,6 +1,7 @@
 
 import uuid
 import shutil
+import mimetypes
 from pathlib import Path
 
 from fastapi import (
@@ -71,16 +72,35 @@ app.mount(
 # HOME ENDPOINT
 # ==================================
 
-@app.get("/")
+@app.get("/", include_in_schema=False)
 async def home():
+    index_file = BASE_DIR / "index.html"
+    if index_file.is_file():
+        return FileResponse(index_file, media_type="text/html")
     return {
         "success": True,
         "app": "TRANSLAT KHMER AI STUDIO PRO",
         "version": "1.0.0",
         "status": "online",
-        "message": "Welcome to Khmer AI Studio",
+        "message": "Frontend file is not installed yet",
         "documentation": "/docs"
     }
+
+
+@app.get("/manifest.json", include_in_schema=False)
+async def web_manifest():
+    path = BASE_DIR / "manifest.json"
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="Manifest not found")
+    return FileResponse(path, media_type="application/manifest+json")
+
+
+@app.get("/sw.js", include_in_schema=False)
+async def service_worker():
+    path = BASE_DIR / "sw.js"
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="Service worker not found")
+    return FileResponse(path, media_type="application/javascript")
 
 
 # ==================================
@@ -221,10 +241,11 @@ async def get_video(filename: str):
             detail="Video not found"
         )
 
+    media_type = mimetypes.guess_type(safe_name)[0] or "application/octet-stream"
     return FileResponse(
         path=str(file_path),
-        media_type="application/octet-stream",
-        filename=safe_name
+        media_type=media_type,
+        content_disposition_type="inline"
     )
 
 
