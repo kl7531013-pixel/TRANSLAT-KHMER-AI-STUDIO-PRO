@@ -377,7 +377,7 @@ def detect_text_regions(video_path: Path, duration: float, interval: float, job_
                 "start": min(match["start"], item["start"]),
                 "end": max(match["end"], item["end"])
             })
-    return merged[:80]
+    return merged[:24]
 
 
 def build_video_filter(payload, srt_path, title, regions):
@@ -551,13 +551,14 @@ def process_video(payload: ProcessRequest, job_id=None):
         filter_graph = build_video_filter(payload, srt_path, auto_title, regions)
         update_job(job_id, 90, "កំពុងព្រិលបិទអក្សរដើម ដាក់ Subtitle ខ្មែរ និង Export...")
         cmd = [
-            "ffmpeg", "-y", "-i", str(src), "-i", str(dubbed),
+            "ffmpeg", "-y", "-filter_complex_threads", "1", "-i", str(src), "-i", str(dubbed),
             "-filter_complex", filter_graph,
             "-map", "[vout]", "-map", "1:a:0",
             "-c:v", "libx264", "-preset", "ultrafast",
             "-threads", "1", "-crf", "27", "-c:a", "aac", "-b:a", "96k",
             "-shortest", "-movflags", "+faststart", str(output)
         ]
+        run_cmd(cmd)
         return {"success": True, "filename": output_name, "url": "/outputs/" + output_name,
                 "segments": len(segments), "detected_language": language, "voice": used_voice,
                 "auto_title": auto_title, "audio_track": "Khmer narration only",
