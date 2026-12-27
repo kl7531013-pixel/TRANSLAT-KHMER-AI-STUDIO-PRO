@@ -2,7 +2,11 @@
 import uuid
 import shutil
 import mimetypes
+import os
+import requests
 from pathlib import Path
+
+from pydantic import BaseModel, Field
 
 from fastapi import (
     FastAPI,
@@ -357,3 +361,96 @@ async def api_root():
         "health": "/health",
         "status": "/api/status"
     }
+
+
+# ==================================
+# GEMINI TEXT TRANSLATION
+# ==================================
+
+class TranslationRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=20000)
+    source_language: str = "auto"
+    target_language: str = "Khmer"
+
+
+def get_gemini_keys():
+    names = ["GEMINI_API_KEY"] + [f"GEMINI_API_KEY_{i}" for i in range(1, 7)]
+    return [os.getenv(name, "").strip() for name in names if os.getenv(name, "").strip()]
+
+
+@app.get("/api/ai/status")
+async def ai_status():
+    keys = get_gemini_keys()
+    return {
+        "provider": "Google Gemini",
+        "configured": bool(keys),
+        "available_key_slots": len(keys),
+        "model": os.getenv("GEMINI_MODEL", "gemini-2.5-flash"),
+        "translation": "ready" if keys else "missing_environment_keys"
+    }
+
+
+@app.post("/api/translate")
+async def translate_text(payload: TranslationRequest):
+    keys = get_gemini_keys()
+    if not keys:
+        raise HTTPException(
+            status_code=503,
+            detail="Gemini API keys are not configured on the server. Add GEMINI_API_KEY in Render Environment."
+        )
+
+    model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
+    endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    prompt = (
+        "You are a professional audiovisual translator. Translate the supplied spoken dialogue "
+        f"from {payload.source_language} into natural, concise, conversational {payload.target_language}. "
+        "Preserve meaning, names, numbers, tone, and speaker intent. Do not add explanations, "
+        "labels, quotation marks, or commentary. Return only the translated text.\n\n"
+        f"TEXT:\n{payload.text}"
+    )
+
+    last_error = "Gemini request failed"
+    for api_key in keys:
+        try:
+            response = requests.post(
+                endpoint,
+                params={"key": api_key},
+                json={
+                    "contents": [{"parts": [{"text": prompt}]}],
+                    "generationConfig": {"temperature": 0.2}
+                },
+                timeout=45
+            )
+            if response.status_code in (401, 403, 429, 500, 502, 503, 504):
+                last_error = f"Gemini returned HTTP {response.status_code}"
+                continue
+            if not response.ok:
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"Gemini request error: HTTP {response.status_code}"
+                )
+            data = response.json()
+            candidates = data.get("candidates", [])
+            translated = "".join(
+                part.get("text", "")
+                for part in candidates[0].get("content", {}).get("parts", [])
+                if part.get("text")
+            ).strip() if candidates else ""
+            if not translated:
+                raise HTTPException(status_code=502, detail="Gemini returned an empty translation")
+            return {
+                "success": True,
+                "provider": "Google Gemini",
+                "model": model,
+                "source_language": payload.source_language,
+                "target_language": payload.target_language,
+                "translated_text": translated
+            }
+        except requests.RequestException:
+            last_error = "Could not connect to Gemini API"
+            continue
+
+    raise HTTPException(
+        status_code=502,
+        detail=f"All configured Gemini keys failed. Last result: {last_error}"
+    )
