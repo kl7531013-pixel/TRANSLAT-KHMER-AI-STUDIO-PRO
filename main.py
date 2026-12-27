@@ -47,29 +47,40 @@ def gemini_translate(text, source="auto"):
     keys = gemini_keys()
     if not keys:
         raise RuntimeError("មិនទាន់កំណត់ GEMINI_API_KEY នៅ Render Environment ទេ")
-    model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+
+    # Gemini 2.5 Flash is no longer a safe default for new projects.
+    # Try the configured model first, then the current cost-efficient model.
+    configured_model = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
+    models = list(dict.fromkeys([configured_model, "gemini-3.5-flash-lite"]))
     prompt = ("Translate this spoken dialogue into natural conversational Khmer. Preserve meaning, "
-              "names and tone. Return only Khmer translation, no explanation.\n"
-              f"Source language: {source}\nText: {text}")
+              "names and tone. Return only Khmer translation, no explanation.\\n"
+              f"Source language: {source}\\nText: {text}")
     last = "Gemini request failed"
-    for key in keys:
-        try:
-            r = requests.post(url, params={"key": key},
-                json={"contents": [{"parts": [{"text": prompt}]}],
-                      "generationConfig": {"temperature": 0.2}}, timeout=60)
-            if r.status_code in (401, 403, 429, 500, 502, 503, 504):
-                last = f"Gemini HTTP {r.status_code}"
-                continue
-            r.raise_for_status()
-            candidates = r.json().get("candidates", [])
-            answer = "".join(p.get("text", "") for p in candidates[0].get("content", {}).get("parts", [])) if candidates else ""
-            if answer.strip():
-                return answer.strip()
-            last = "Gemini returned empty text"
-        except requests.RequestException as e:
-            last = str(e)
-    raise RuntimeError("Gemini keys failed: " + last)
+
+    for model in models:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        for key in keys:
+            try:
+                r = requests.post(url, headers={"x-goog-api-key": key},
+                    json={"contents": [{"parts": [{"text": prompt}]}],
+                          "generationConfig": {"temperature": 0.2}}, timeout=60)
+                if r.status_code == 404:
+                    # A model may be listed but unavailable to this API key/project.
+                    last = f"model {model} is unavailable (HTTP 404)"
+                    break
+                if r.status_code in (401, 403, 429, 500, 502, 503, 504):
+                    last = f"Gemini HTTP {r.status_code}"
+                    continue
+                r.raise_for_status()
+                candidates = r.json().get("candidates", [])
+                answer = "".join(p.get("text", "") for p in candidates[0].get("content", {}).get("parts", [])) if candidates else ""
+                if answer.strip():
+                    return answer.strip()
+                last = "Gemini returned empty text"
+            except requests.RequestException as e:
+                last = str(e)
+
+    raise RuntimeError("Gemini keys/models failed: " + last)
 
 def gemini_translate_many(texts, source="auto"):
     """Translate several short speech segments concurrently while preserving order."""
@@ -100,7 +111,7 @@ def _whisper_available():
 async def ai_status():
     return {"provider": "Google Gemini", "configured": bool(gemini_keys()),
             "available_key_slots": len(gemini_keys()),
-            "model": os.getenv("GEMINI_MODEL", "gemini-2.5-flash")}
+            "model": os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")}
 
 @app.get("/api/ffmpeg")
 async def ffmpeg_status():
