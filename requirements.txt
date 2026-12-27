@@ -7,6 +7,5 @@ pydantic
 requests
 python-dotenv
 google-generativeai
-faster-whisper
 edge-tts
 gTTS
