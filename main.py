@@ -202,7 +202,7 @@ def gemini_transcribe_audio(audio_path: Path, source="auto"):
         "Do not summarize or translate. Source language: " + source
     )
     models = list(dict.fromkeys([os.getenv("GEMINI_TRANSCRIBE_MODEL", "gemini-3.8-flash").strip(),
-                                 "gemini-3.5-flash"]))
+                                 "gemini-3.5-flash-lite"]))
     last = "Gemini transcription failed"
     for model in models:
         url = "https://generativelanguage.googleapis.com/v1beta/models/" + model + ":generateContent"
