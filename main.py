@@ -218,7 +218,7 @@ class ProcessRequest(BaseModel):
     blur_w: float = Field(default=1.0, ge=0.05, le=1.0)
     blur_h: float = Field(default=0.24, ge=0.05, le=1.0)
     auto_cover: bool = True
-    ocr_interval: float = Field(default=2.5, ge=1.0, le=8.0)
+    ocr_interval: float = Field(default=1.5, ge=1.0, le=8.0)
 
 def run_cmd(args):
     p = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -281,6 +281,156 @@ def media_duration(path: Path) -> float:
     value = run_cmd(["ffprobe", "-v", "error", "-show_entries", "format=duration",
                      "-of", "default=noprint_wrappers=1:nokey=1", str(path)]).strip()
     return float(value)
+
+
+
+def detect_text_regions(video_path: Path, duration: float, interval: float, job_id=None):
+    """Find visible Latin/CJK text and return time-bounded boxes in 720x1280 output coordinates."""
+    import cv2
+    import pytesseract
+    from pytesseract import Output
+
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        raise RuntimeError("មិនអាចបើកវីដេអូសម្រាប់ស្កេន OCR បាន")
+    interval = max(1.0, min(8.0, float(interval)))
+    regions = []
+    sample_times = []
+    t = 0.15
+    while t < duration:
+        sample_times.append(t)
+        t += interval
+    try:
+        for index, stamp in enumerate(sample_times):
+            cap.set(cv2.CAP_PROP_POS_MSEC, stamp * 1000)
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                continue
+            h, w = frame.shape[:2]
+            scale = max(540.0 / w, 960.0 / h)
+            nw, nh = int(round(w * scale)), int(round(h * scale))
+            frame = cv2.resize(frame, (nw, nh), interpolation=cv2.INTER_AREA)
+            x0, y0 = max(0, (nw - 540) // 2), max(0, (nh - 960) // 2)
+            frame = frame[y0:y0 + 960, x0:x0 + 540]
+            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            data = pytesseract.image_to_data(
+                rgb,
+                lang=os.getenv("OCR_LANGS", "eng+chi_sim+chi_tra"),
+                config="--psm 11",
+                output_type=Output.DICT
+            )
+            start = max(0.0, stamp - interval * 0.55)
+            end = min(duration, stamp + interval * 0.55)
+            for j, raw_text in enumerate(data.get("text", [])):
+                text_value = str(raw_text).strip()
+                try:
+                    confidence = float(data["conf"][j])
+                except (ValueError, TypeError, KeyError):
+                    confidence = -1
+                if not text_value or confidence < 35:
+                    continue
+                if not any(ch.isalnum() or ord(ch) > 127 for ch in text_value):
+                    continue
+                rx = int(data["left"][j] * (720 / 540))
+                ry = int(data["top"][j] * (1280 / 960))
+                rw = max(1, int(data["width"][j] * (720 / 540)))
+                rh = max(1, int(data["height"][j] * (1280 / 960)))
+                pad_x, pad_y = 9, 7
+                x = max(0, rx - pad_x)
+                y = max(0, ry - pad_y)
+                right = min(720, rx + rw + pad_x)
+                bottom = min(1280, ry + rh + pad_y)
+                if right - x >= 12 and bottom - y >= 10:
+                    regions.append({
+                        "x": x, "y": y, "w": right - x, "h": bottom - y,
+                        "start": start, "end": end
+                    })
+            if job_id:
+                update_job(job_id, 49 + 8 * (index + 1) / max(1, len(sample_times)),
+                           f"កំពុងស្កេនអក្សរដើមដោយ OCR {index + 1}/{len(sample_times)}")
+    finally:
+        cap.release()
+
+    # Merge boxes that recur in approximately the same position across adjacent samples.
+    merged = []
+    for item in sorted(regions, key=lambda r: (r["start"], r["y"], r["x"])):
+        match = None
+        for old in reversed(merged[-100:]):
+            ix1, iy1 = max(item["x"], old["x"]), max(item["y"], old["y"])
+            ix2 = min(item["x"] + item["w"], old["x"] + old["w"])
+            iy2 = min(item["y"] + item["h"], old["y"] + old["h"])
+            inter = max(0, ix2 - ix1) * max(0, iy2 - iy1)
+            union = item["w"] * item["h"] + old["w"] * old["h"] - inter
+            overlap = inter / max(1, union)
+            if overlap >= 0.25 and item["start"] <= old["end"] + interval * 1.2:
+                match = old
+                break
+        if match is None:
+            merged.append(dict(item))
+        else:
+            left = min(match["x"], item["x"])
+            top = min(match["y"], item["y"])
+            right = max(match["x"] + match["w"], item["x"] + item["w"])
+            bottom = max(match["y"] + match["h"], item["y"] + item["h"])
+            match.update({
+                "x": left, "y": top, "w": right - left, "h": bottom - top,
+                "start": min(match["start"], item["start"]),
+                "end": max(match["end"], item["end"])
+            })
+    return merged[:80]
+
+
+def build_video_filter(payload, srt_path, title, regions):
+    """Build a low-memory FFmpeg graph that blurs only OCR text boxes, then draws Khmer captions."""
+    filters = ["[0:v]scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280[v0]"]
+    last = "v0"
+    for index, region in enumerate(regions):
+        x = max(0, min(719, int(region["x"])))
+        y = max(0, min(1279, int(region["y"])))
+        w = max(1, min(720 - x, int(region["w"])))
+        h = max(1, min(1280 - y, int(region["h"])))
+        start = max(0.0, float(region["start"]))
+        end = max(start + 0.05, float(region["end"]))
+        base, source, blurred, output = (
+            f"base{index}", f"src{index}", f"blur{index}", f"v{index + 1}"
+        )
+        filters.append(f"[{last}]split=2[{base}][{source}]")
+        filters.append(
+            f"[{source}]crop={w}:{h}:{x}:{y},boxblur=20:2[{blurred}]"
+        )
+        filters.append(
+            f"[{base}][{blurred}]overlay={x}:{y}:"
+            f"enable='between(t,{start:.3f},{end:.3f})'[{output}]"
+        )
+        last = output
+
+    escaped_srt = srt_path.replace("\\", "/").replace(":", r"\:").replace("'", r"\'")
+    subtitle = (
+        f"[{last}]subtitles='{escaped_srt}':charenc=UTF-8:"
+        "force_style='FontName=Noto Sans Khmer,FontSize=25,Outline=2,"
+        "Shadow=1,Alignment=2,MarginV=55'[vsub]"
+    )
+    filters.append(subtitle)
+    last = "vsub"
+
+    font = "/usr/share/fonts/truetype/noto/NotoSansKhmer-Regular.ttf"
+    if title:
+        safe_title = title.replace("\\", r"\\").replace(":", r"\:").replace("'", r"\'").replace("%", r"\%")
+        filters.append(
+            f"[{last}]drawtext=text='{safe_title}':fontfile={font}:fontcolor=white:"
+            "fontsize=30:borderw=3:x=(w-text_w)/2:y=h*0.05[vtitle]"
+        )
+        last = "vtitle"
+    if payload.ticker.strip():
+        ticker = payload.ticker.replace("\\", r"\\").replace(":", r"\:").replace("'", r"\'").replace("%", r"\%")
+        filters.append(
+            f"[{last}]drawtext=text='{ticker}':fontfile={font}:fontcolor=white:"
+            r"fontsize=22:borderw=2:x=w-mod(t*100\,w+text_w):y=h*0.90[vout]"
+        )
+        last = "vout"
+    if last != "vout":
+        filters.append(f"[{last}]null[vout]")
+    return ";".join(filters)
 
 
 def process_video(payload: ProcessRequest, job_id=None):
@@ -380,75 +530,34 @@ def process_video(payload: ProcessRequest, job_id=None):
                 cf.write("file '" + str(item).replace("'", "'\\''") + "'\n")
         dubbed = work / "dubbed.mp3"
         run_cmd(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(concat), "-c", "copy", str(dubbed)])
+        regions = []
+        if payload.auto_cover:
+            update_job(job_id, 48, "កំពុងស្កេនរកអក្សរដើមដោយ OCR...")
+            regions = detect_text_regions(src, duration, payload.ocr_interval, job_id)
+            if not regions:
+                # Fallback to the configured manual rectangle only if OCR found no readable text.
+                bx = max(0.0, min(0.95, payload.blur_x))
+                by = max(0.0, min(0.95, payload.blur_y))
+                bw = max(0.05, min(1.0 - bx, payload.blur_w))
+                bh = max(0.05, min(1.0 - by, payload.blur_h))
+                regions = [{
+                    "x": int(bx * 720), "y": int(by * 1280),
+                    "w": int(bw * 720), "h": int(bh * 1280),
+                    "start": 0.0, "end": duration
+                }]
         output_name = "khmer_" + uuid.uuid4().hex + ".mp4"
         output = OUTPUT_DIR / output_name
-        srt_path = str(srt).replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
-        subtitle_filter = "subtitles='" + srt_path + "':charenc=UTF-8:force_style='FontName=Noto Sans Khmer,FontSize=25,Outline=2,Shadow=1,Alignment=2,MarginV=55'"
-        vf = ["scale=720:1280:force_original_aspect_ratio=increase", "crop=720:1280"]
-        # Blur the original subtitle strip before drawing the new Khmer captions.
-        # This is a safe default region, not OCR-based text detection; the source may
-        # place captions elsewhere, so users can disable it or adjust normalized values.
-        if payload.auto_cover:
-            bx = max(0.0, min(0.95, payload.blur_x))
-            by = max(0.0, min(0.95, payload.blur_y))
-            bw = max(0.05, min(1.0 - bx, payload.blur_w))
-            bh = max(0.05, min(1.0 - by, payload.blur_h))
-            vf = [
-                "split[base][blur_src]",
-                f"[blur_src]crop=w=iw*{bw}:h=ih*{bh}:x=iw*{bx}:y=ih*{by},boxblur=20:2[blurred]",
-                "[base][blurred]overlay=x=W*"+str(bx)+":y=H*"+str(by)+"[covered]",
-                "[covered]scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280[framed]",
-                "[framed]"+subtitle_filter+"[captioned]"
-            ]
-        else:
-            vf = ["scale=720:1280:force_original_aspect_ratio=increase", "crop=720:1280",
-                  subtitle_filter]
-        if auto_title:
-            title = auto_title.replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'").replace("%", "\\%")
-            vf.append("drawtext=text='" + title + "':fontfile=/usr/share/fonts/truetype/noto/NotoSansKhmer-Regular.ttf:fontcolor=white:fontsize=30:borderw=3:x=(w-text_w)/2:y=h*0.05")
-        if payload.ticker.strip():
-            ticker = payload.ticker.replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'").replace("%", "\\%")
-            vf.append("drawtext=text='" + ticker + "':fontfile=/usr/share/fonts/truetype/noto/NotoSansKhmer-Regular.ttf:fontcolor=white:fontsize=22:borderw=2:x=w-mod(t*100\\,w+text_w):y=h*0.90")
-        update_job(job_id, 90, "កំពុងបញ្ចូល Subtitle និង Export វីដេអូ...")
-        # Add title/ticker to the final video filter chain after Khmer subtitles.
-        if auto_title:
-            title = auto_title.replace("\\\\", "\\\\\\\\").replace(":", "\\\\:").replace("'", "\\\\'").replace("%", "\\\\%")
-            title_filter = "drawtext=text='" + title + "':fontfile=/usr/share/fonts/truetype/noto/NotoSansKhmer-Regular.ttf:fontcolor=white:fontsize=30:borderw=3:x=(w-text_w)/2:y=h*0.05"
-            if payload.auto_cover:
-                vf.append("[captioned]"+title_filter+"[vtitle]")
-            else:
-                vf.append(title_filter)
-        if payload.ticker.strip():
-            ticker = payload.ticker.replace("\\\\", "\\\\\\\\").replace(":", "\\\\:").replace("'", "\\\\'").replace("%", "\\\\%")
-            ticker_filter = "drawtext=text='" + ticker + "':fontfile=/usr/share/fonts/truetype/noto/NotoSansKhmer-Regular.ttf:fontcolor=white:fontsize=22:borderw=2:x=w-mod(t*100\\\\,w+text_w):y=h*0.90"
-            if payload.auto_cover or auto_title:
-                prev = "vtitle" if auto_title else "captioned"
-                vf.append("["+prev+"]"+ticker_filter+"[vout]")
-            else:
-                vf.append(ticker_filter)
-        if payload.auto_cover:
-            if payload.ticker.strip():
-                vf[-1] = vf[-1] + "[vout]" if not vf[-1].endswith("[vout]") else vf[-1]
-            elif auto_title:
-                vf[-1] = vf[-1] + "[vout]"
-            else:
-                vf[-1] = vf[-1] + "[vout]"
-            filter_graph = ";".join(vf)
-            video_map = "[vout]"
-        else:
-            filter_graph = ",".join(vf)
-            video_map = "[vout]" if (auto_title or payload.ticker.strip()) else "0:v:0"
-        cmd = ["ffmpeg", "-y", "-i", str(src), "-i", str(dubbed)]
-        if payload.auto_cover:
-            cmd += ["-filter_complex", filter_graph, "-map", video_map]
-        elif auto_title or payload.ticker.strip():
-            cmd += ["-vf", filter_graph, "-map", "0:v:0"]
-        else:
-            cmd += ["-vf", filter_graph, "-map", "0:v:0"]
-        cmd += ["-map", "1:a:0", "-c:v", "libx264", "-preset", "ultrafast",
-                "-threads", "1", "-crf", "27", "-c:a", "aac", "-b:a", "96k",
-                "-shortest", "-movflags", "+faststart", str(output)]
-        run_cmd(cmd)
+        srt_path = str(srt).replace("\\", "/")
+        filter_graph = build_video_filter(payload, srt_path, auto_title, regions)
+        update_job(job_id, 90, "កំពុងព្រិលបិទអក្សរដើម ដាក់ Subtitle ខ្មែរ និង Export...")
+        cmd = [
+            "ffmpeg", "-y", "-i", str(src), "-i", str(dubbed),
+            "-filter_complex", filter_graph,
+            "-map", "[vout]", "-map", "1:a:0",
+            "-c:v", "libx264", "-preset", "ultrafast",
+            "-threads", "1", "-crf", "27", "-c:a", "aac", "-b:a", "96k",
+            "-shortest", "-movflags", "+faststart", str(output)
+        ]
         return {"success": True, "filename": output_name, "url": "/outputs/" + output_name,
                 "segments": len(segments), "detected_language": language, "voice": used_voice,
                 "auto_title": auto_title, "audio_track": "Khmer narration only",
