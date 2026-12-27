@@ -1,456 +1,292 @@
-
-import uuid
-import shutil
+import asyncio
+import json
 import mimetypes
 import os
-import requests
+import shutil
+import subprocess
+import tempfile
+import uuid
 from pathlib import Path
 
-from pydantic import BaseModel, Field
-
-from fastapi import (
-    FastAPI,
-    UploadFile,
-    File,
-    HTTPException
-)
+import requests
+from fastapi import FastAPI, UploadFile, File, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
-
-# ==================================
-# PROJECT CONFIGURATION
-# ==================================
+from pydantic import BaseModel, Field
 
 BASE_DIR = Path(__file__).resolve().parent
-
 UPLOAD_DIR = BASE_DIR / "uploads"
 OUTPUT_DIR = BASE_DIR / "outputs"
-
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+MAX_FILE_SIZE = int(os.getenv("MAX_UPLOAD_MB", "500")) * 1024 * 1024
+CHUNK_SIZE = 1024 * 1024
+ALLOWED_EXTENSIONS = {".mp4", ".mov", ".mkv", ".webm"}
 
-MAX_FILE_SIZE = 500 * 1024 * 1024  # 500 MB
-CHUNK_SIZE = 1024 * 1024  # 1 MB
-
-ALLOWED_EXTENSIONS = {
-    ".mp4",
-    ".mov",
-    ".mkv",
-    ".webm"
-}
-
-# ==================================
-# FASTAPI APPLICATION
-# ==================================
-
-app = FastAPI(
-    title="TRANSLAT KHMER AI STUDIO PRO",
-    description="AI Video Translation and Khmer Voice Dubbing API",
-    version="1.0.0"
-)
-
-# ==================================
-# CORS CONFIGURATION
-# ==================================
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=False,
-    allow_methods=["*"],
-    allow_headers=["*"]
-)
-
-# ==================================
-# STATIC OUTPUT FILES
-# ==================================
-
-app.mount(
-    "/outputs",
-    StaticFiles(directory=str(OUTPUT_DIR)),
-    name="outputs"
-)
-
-# ==================================
-# HOME ENDPOINT
-# ==================================
+app = FastAPI(title="TRANSLAT KHMER AI STUDIO PRO", version="2.0.0")
+app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_credentials=False,
+                   allow_methods=["*"], allow_headers=["*"])
+app.mount("/outputs", StaticFiles(directory=str(OUTPUT_DIR)), name="outputs")
 
 @app.get("/", include_in_schema=False)
 async def home():
-    index_file = BASE_DIR / "index.html"
-    if index_file.is_file():
-        return FileResponse(index_file, media_type="text/html")
-    return {
-        "success": True,
-        "app": "TRANSLAT KHMER AI STUDIO PRO",
-        "version": "1.0.0",
-        "status": "online",
-        "message": "Frontend file is not installed yet",
-        "documentation": "/docs"
-    }
-
-
-@app.get("/manifest.json", include_in_schema=False)
-async def web_manifest():
-    path = BASE_DIR / "manifest.json"
-    if not path.is_file():
-        raise HTTPException(status_code=404, detail="Manifest not found")
-    return FileResponse(path, media_type="application/manifest+json")
-
-
-@app.get("/sw.js", include_in_schema=False)
-async def service_worker():
-    path = BASE_DIR / "sw.js"
-    if not path.is_file():
-        raise HTTPException(status_code=404, detail="Service worker not found")
-    return FileResponse(path, media_type="application/javascript")
-
-
-# ==================================
-# HEALTH CHECK
-# ==================================
+    p = BASE_DIR / "index.html"
+    return FileResponse(p, media_type="text/html") if p.is_file() else {"app": "TRANSLAT KHMER AI STUDIO PRO", "status": "online"}
 
 @app.get("/health")
 async def health():
-    return {
-        "success": True,
-        "status": "healthy",
-        "message": "Backend is running"
-    }
+    return {"success": True, "status": "healthy"}
 
+def gemini_keys():
+    names = ["GEMINI_API_KEY"] + [f"GEMINI_API_KEY_{i}" for i in range(1, 7)]
+    return [os.getenv(n, "").strip() for n in names if os.getenv(n, "").strip()]
 
-# ==================================
-# API STATUS
-# ==================================
+def gemini_translate(text, source="auto"):
+    keys = gemini_keys()
+    if not keys:
+        raise RuntimeError("មិនទាន់កំណត់ GEMINI_API_KEY នៅ Render Environment ទេ")
+    model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    prompt = ("Translate this spoken dialogue into natural conversational Khmer. Preserve meaning, "
+              "names and tone. Return only Khmer translation, no explanation.\n"
+              f"Source language: {source}\nText: {text}")
+    last = "Gemini request failed"
+    for key in keys:
+        try:
+            r = requests.post(url, params={"key": key},
+                json={"contents": [{"parts": [{"text": prompt}]}],
+                      "generationConfig": {"temperature": 0.2}}, timeout=60)
+            if r.status_code in (401, 403, 429, 500, 502, 503, 504):
+                last = f"Gemini HTTP {r.status_code}"
+                continue
+            r.raise_for_status()
+            candidates = r.json().get("candidates", [])
+            answer = "".join(p.get("text", "") for p in candidates[0].get("content", {}).get("parts", [])) if candidates else ""
+            if answer.strip():
+                return answer.strip()
+            last = "Gemini returned empty text"
+        except requests.RequestException as e:
+            last = str(e)
+    raise RuntimeError("Gemini keys failed: " + last)
 
 @app.get("/api/status")
 async def api_status():
-    return {
-        "success": True,
-        "backend": "running",
-        "upload": "ready",
-        "video_processing": "basic",
-        "ffmpeg": (
-            "installed"
-            if shutil.which("ffmpeg")
-            else "not_installed"
-        ),
-        "ai_translation": "integration_pending",
-        "khmer_tts": "integration_pending"
-    }
+    keys = gemini_keys()
+    return {"success": True, "backend": "running", "upload": "ready",
+            "ffmpeg": "installed" if shutil.which("ffmpeg") else "not_installed",
+            "ai_translation": "ready" if keys else "missing_api_key",
+            "whisper": "available" if _whisper_available() else "not_loaded",
+            "khmer_tts": "edge_tts"}
 
+def _whisper_available():
+    try:
+        import faster_whisper
+        return True
+    except Exception:
+        return False
 
-# ==================================
-# SERVER INFORMATION
-# ==================================
+@app.get("/api/ai/status")
+async def ai_status():
+    return {"provider": "Google Gemini", "configured": bool(gemini_keys()),
+            "available_key_slots": len(gemini_keys()),
+            "model": os.getenv("GEMINI_MODEL", "gemini-2.5-flash")}
 
-@app.get("/api/info")
-async def api_info():
-    return {
-        "application": "TRANSLAT KHMER AI STUDIO PRO",
-        "version": "1.0.0",
-        "max_upload_size_mb": 500,
-        "supported_formats": sorted(ALLOWED_EXTENSIONS)
-    }
-
-# ==================================
-# VIDEO UPLOAD
-# ==================================
+@app.get("/api/ffmpeg")
+async def ffmpeg_status():
+    return {"success": True, "installed": bool(shutil.which("ffmpeg")), "path": shutil.which("ffmpeg")}
 
 @app.post("/api/upload")
 async def upload_video(file: UploadFile = File(...)):
-
-    original_name = Path(
-        file.filename or "video.mp4"
-    ).name
-
-    extension = Path(original_name).suffix.lower()
-
-    if extension not in ALLOWED_EXTENSIONS:
-        raise HTTPException(
-            status_code=400,
-            detail="Unsupported video format"
-        )
-
+    name = Path(file.filename or "video.mp4").name
+    ext = Path(name).suffix.lower()
+    if ext not in ALLOWED_EXTENSIONS:
+        raise HTTPException(400, "Unsupported video format")
     video_id = uuid.uuid4().hex
-    filename = f"{video_id}{extension}"
-    file_path = UPLOAD_DIR / filename
-
-    total_size = 0
-
+    dest = UPLOAD_DIR / f"{video_id}{ext}"
+    total = 0
     try:
-        with file_path.open("wb") as buffer:
-
+        with dest.open("wb") as out:
             while True:
                 chunk = await file.read(CHUNK_SIZE)
-
                 if not chunk:
                     break
-
-                total_size += len(chunk)
-
-                if total_size > MAX_FILE_SIZE:
-                    raise HTTPException(
-                        status_code=413,
-                        detail="Video exceeds 500 MB limit"
-                    )
-
-                buffer.write(chunk)
-
-        if total_size == 0:
-            raise HTTPException(
-                status_code=400,
-                detail="Empty video file"
-            )
-
+                total += len(chunk)
+                if total > MAX_FILE_SIZE:
+                    raise HTTPException(413, f"Video exceeds {MAX_FILE_SIZE // 1048576} MB")
+                out.write(chunk)
+        if total == 0:
+            raise HTTPException(400, "Empty video file")
     except Exception:
-        if file_path.exists():
-            file_path.unlink()
+        dest.unlink(missing_ok=True)
         raise
-
     finally:
         await file.close()
-
-    return {
-        "success": True,
-        "message": "Video uploaded successfully",
-        "video_id": video_id,
-        "filename": filename,
-        "size_bytes": total_size,
-        "video_url": f"/api/video/{filename}"
-    }
-
-
-# ==================================
-# VIEW UPLOADED VIDEO
-# ==================================
+    return {"success": True, "video_id": video_id, "filename": dest.name,
+            "size_bytes": total, "video_url": f"/api/video/{dest.name}"}
 
 @app.get("/api/video/{filename}")
 async def get_video(filename: str):
-
-    safe_name = Path(filename).name
-
-    if safe_name != filename:
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid filename"
-        )
-
-    file_path = UPLOAD_DIR / safe_name
-
-    if not file_path.is_file():
-        raise HTTPException(
-            status_code=404,
-            detail="Video not found"
-        )
-
-    media_type = mimetypes.guess_type(safe_name)[0] or "application/octet-stream"
-    return FileResponse(
-        path=str(file_path),
-        media_type=media_type,
-        content_disposition_type="inline"
-    )
-
-
-# ==================================
-# LIST UPLOADED VIDEOS
-# ==================================
+    safe = Path(filename).name
+    p = UPLOAD_DIR / safe
+    if safe != filename or not p.is_file():
+        raise HTTPException(404, "Video not found")
+    return FileResponse(p, media_type=mimetypes.guess_type(safe)[0] or "application/octet-stream")
 
 @app.get("/api/videos")
-async def list_videos():
-
-    videos = []
-
-    for item in UPLOAD_DIR.iterdir():
-
-        if item.is_file():
-            videos.append({
-                "filename": item.name,
-                "size_bytes": item.stat().st_size,
-                "url": f"/api/video/{item.name}"
-            })
-
-    return {
-        "success": True,
-        "total": len(videos),
-        "videos": videos
-    }
-
-# ==================================
-# FFMPEG CHECK
-# ==================================
-
-@app.get("/api/ffmpeg")
-async def check_ffmpeg():
-
-    ffmpeg_path = shutil.which("ffmpeg")
-
-    return {
-        "success": True,
-        "installed": ffmpeg_path is not None,
-        "path": ffmpeg_path
-    }
-
-
-# ==================================
-# SUPPORTED LANGUAGES
-# ==================================
-
-@app.get("/api/languages")
-async def get_languages():
-
-    return {
-        "success": True,
-        "source_languages": [
-            "Chinese",
-            "English",
-            "Thai",
-            "Vietnamese",
-            "Japanese",
-            "Korean",
-            "French",
-            "Spanish"
-        ],
-        "target_languages": [
-            "Khmer"
-        ],
-        "voices": [
-            "Khmer Male",
-            "Khmer Female"
-        ]
-    }
-
-
-# ==================================
-# OUTPUT VIDEO LIST
-# ==================================
+async def videos():
+    items = [{"filename": p.name, "size_bytes": p.stat().st_size, "url": f"/api/video/{p.name}"}
+             for p in UPLOAD_DIR.iterdir() if p.is_file()]
+    return {"success": True, "total": len(items), "videos": items}
 
 @app.get("/api/outputs")
-async def list_outputs():
-
-    files = []
-
-    for item in OUTPUT_DIR.iterdir():
-
-        if item.is_file():
-            files.append({
-                "filename": item.name,
-                "url": f"/outputs/{item.name}",
-                "size_bytes": item.stat().st_size
-            })
-
-    return {
-        "success": True,
-        "total": len(files),
-        "outputs": files
-    }
-
-
-# ==================================
-# ROOT STATUS
-# ==================================
-
-@app.get("/api")
-async def api_root():
-
-    return {
-        "success": True,
-        "message": "TRANSLAT KHMER AI STUDIO PRO API",
-        "documentation": "/docs",
-        "health": "/health",
-        "status": "/api/status"
-    }
-
-
-# ==================================
-# GEMINI TEXT TRANSLATION
-# ==================================
+async def outputs():
+    items = [{"filename": p.name, "url": f"/outputs/{p.name}", "size_bytes": p.stat().st_size}
+             for p in OUTPUT_DIR.iterdir() if p.is_file()]
+    return {"success": True, "total": len(items), "outputs": items}
 
 class TranslationRequest(BaseModel):
     text: str = Field(min_length=1, max_length=20000)
     source_language: str = "auto"
     target_language: str = "Khmer"
 
-
-def get_gemini_keys():
-    names = ["GEMINI_API_KEY"] + [f"GEMINI_API_KEY_{i}" for i in range(1, 7)]
-    return [os.getenv(name, "").strip() for name in names if os.getenv(name, "").strip()]
-
-
-@app.get("/api/ai/status")
-async def ai_status():
-    keys = get_gemini_keys()
-    return {
-        "provider": "Google Gemini",
-        "configured": bool(keys),
-        "available_key_slots": len(keys),
-        "model": os.getenv("GEMINI_MODEL", "gemini-2.5-flash"),
-        "translation": "ready" if keys else "missing_environment_keys"
-    }
-
-
 @app.post("/api/translate")
 async def translate_text(payload: TranslationRequest):
-    keys = get_gemini_keys()
-    if not keys:
-        raise HTTPException(
-            status_code=503,
-            detail="Gemini API keys are not configured on the server. Add GEMINI_API_KEY in Render Environment."
-        )
+    try:
+        translated = gemini_translate(payload.text, payload.source_language)
+        return {"success": True, "provider": "Google Gemini", "translated_text": translated}
+    except RuntimeError as e:
+        raise HTTPException(502, str(e))
 
-    model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
-    endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-    prompt = (
-        "You are a professional audiovisual translator. Translate the supplied spoken dialogue "
-        f"from {payload.source_language} into natural, concise, conversational {payload.target_language}. "
-        "Preserve meaning, names, numbers, tone, and speaker intent. Do not add explanations, "
-        "labels, quotation marks, or commentary. Return only the translated text.\n\n"
-        f"TEXT:\n{payload.text}"
-    )
+class ProcessRequest(BaseModel):
+    filename: str
+    source_language: str = "auto"
+    voice: str = "female"
+    segment_minutes: int = Field(default=5, ge=1, le=20)
+    title: str = ""
+    ticker: str = ""
+    blur_x: float | None = None
+    blur_y: float | None = None
+    blur_w: float | None = None
+    blur_h: float | None = None
 
-    last_error = "Gemini request failed"
-    for api_key in keys:
-        try:
-            response = requests.post(
-                endpoint,
-                params={"key": api_key},
-                json={
-                    "contents": [{"parts": [{"text": prompt}]}],
-                    "generationConfig": {"temperature": 0.2}
-                },
-                timeout=45
-            )
-            if response.status_code in (401, 403, 429, 500, 502, 503, 504):
-                last_error = f"Gemini returned HTTP {response.status_code}"
-                continue
-            if not response.ok:
-                raise HTTPException(
-                    status_code=502,
-                    detail=f"Gemini request error: HTTP {response.status_code}"
-                )
-            data = response.json()
-            candidates = data.get("candidates", [])
-            translated = "".join(
-                part.get("text", "")
-                for part in candidates[0].get("content", {}).get("parts", [])
-                if part.get("text")
-            ).strip() if candidates else ""
-            if not translated:
-                raise HTTPException(status_code=502, detail="Gemini returned an empty translation")
-            return {
-                "success": True,
-                "provider": "Google Gemini",
-                "model": model,
-                "source_language": payload.source_language,
-                "target_language": payload.target_language,
-                "translated_text": translated
-            }
-        except requests.RequestException:
-            last_error = "Could not connect to Gemini API"
-            continue
+def run_cmd(args):
+    p = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if p.returncode:
+        raise RuntimeError((p.stderr or "Processing command failed")[-2500:])
+    return p.stdout
 
-    raise HTTPException(
-        status_code=502,
-        detail=f"All configured Gemini keys failed. Last result: {last_error}"
-    )
+def srt_time(seconds):
+    ms = max(0, int(seconds * 1000))
+    h, ms = divmod(ms, 3600000)
+    m, ms = divmod(ms, 60000)
+    s, ms = divmod(ms, 1000)
+    return f"{h:02}:{m:02}:{s:02},{ms:03}"
+
+def process_video(payload: ProcessRequest):
+    if not shutil.which("ffmpeg"):
+        raise RuntimeError("FFmpeg មិនទាន់ដំឡើងនៅ Server")
+    source = Path(payload.filename).name
+    src = UPLOAD_DIR / source
+    if source != payload.filename or not src.is_file():
+        raise RuntimeError("រកមិនឃើញវីដេអូដើម")
+    if not gemini_keys():
+        raise RuntimeError("សូមកំណត់ GEMINI_API_KEY នៅ Render Environment")
+    try:
+        from faster_whisper import WhisperModel
+    except Exception as e:
+        raise RuntimeError("Whisper មិនអាចដំណើរការបាន៖ " + str(e))
+    try:
+        import edge_tts
+    except Exception as e:
+        raise RuntimeError("edge-tts មិនអាចដំណើរការបាន៖ " + str(e))
+
+    model_size = os.getenv("WHISPER_MODEL", "tiny")
+    compute = os.getenv("WHISPER_COMPUTE_TYPE", "int8")
+    model = WhisperModel(model_size, device="cpu", compute_type=compute,
+                         download_root=str(BASE_DIR / "models"))
+    with tempfile.TemporaryDirectory(dir=str(BASE_DIR)) as td:
+        work = Path(td)
+        wav = work / "source.wav"
+        run_cmd(["ffmpeg", "-y", "-i", str(src), "-vn", "-ac", "1", "-ar", "16000",
+                 "-c:a", "pcm_s16le", str(wav)])
+        segments, info = model.transcribe(str(wav), vad_filter=True, beam_size=1)
+        segments = list(segments)
+        if not segments:
+            raise RuntimeError("មិនបានរកឃើញសំឡេងនិយាយក្នុងវីដេអូ")
+        srt = work / "khmer.srt"
+        voice_name = ("km-KH-PisethNeural" if payload.voice == "male" else "km-KH-SreymomNeural")
+        audio_inputs = []
+        with srt.open("w", encoding="utf-8") as sf:
+            for i, seg in enumerate(segments):
+                original = seg.text.strip()
+                if not original:
+                    continue
+                translated = gemini_translate(original, payload.source_language if payload.source_language != "auto" else (info.language or "auto"))
+                sf.write(f"{len(audio_inputs)+1}\n{srt_time(seg.start)} --> {srt_time(seg.end)}\n{translated}\n\n")
+                mp3 = work / f"voice_{len(audio_inputs):05}.mp3"
+                async def make_tts(text, path):
+                    communicate = edge_tts.Communicate(text, voice_name)
+                    await communicate.save(str(path))
+                try:
+                    asyncio.run(make_tts(translated, mp3))
+                except RuntimeError:
+                    loop = asyncio.new_event_loop()
+                    loop.run_until_complete(make_tts(translated, mp3))
+                    loop.close()
+                audio_inputs.append((float(seg.start), mp3))
+        if not audio_inputs:
+            raise RuntimeError("មិនមានសំឡេងខ្មែរដែលអាចបង្កើតបាន")
+        mix = work / "khmer_audio.m4a"
+        cmd = ["ffmpeg", "-y"]
+        for _, mp3 in audio_inputs:
+            cmd += ["-i", str(mp3)]
+        filters = []
+        labels = []
+        for i, (start, _) in enumerate(audio_inputs):
+            delay = max(0, int(start * 1000))
+            filters.append(f"[{i}:a]adelay={delay}|{delay},volume=1.0[a{i}]")
+            labels.append(f"[a{i}]")
+        filters.append("".join(labels) + f"amix=inputs={len(labels)}:duration=longest:dropout_transition=0,alimiter=limit=0.95[mix]")
+        cmd += ["-filter_complex", ";".join(filters), "-map", "[mix]", "-c:a", "aac", "-b:a", "128k", str(mix)]
+        run_cmd(cmd)
+        output_name = f"khmer_{uuid.uuid4().hex}.mp4"
+        output = OUTPUT_DIR / output_name
+        vf = []
+        if srt.is_file():
+            srt_escaped = str(srt).replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
+            vf.append(f"subtitles='{srt_escaped}':charenc=UTF-8:force_style='FontName=Noto Sans Khmer,FontSize=22,Outline=2,Shadow=1,Alignment=2,MarginV=55'")
+        if payload.title.strip():
+            title = payload.title.replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'").replace("%", "\\%")
+            vf.append(f"drawtext=text='{title}':fontfile=/usr/share/fonts/truetype/noto/NotoSansKhmer-Regular.ttf:fontcolor=white:fontsize=30:borderw=3:x=(w-text_w)/2:y=h*0.05")
+        if payload.ticker.strip():
+            ticker = payload.ticker.replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'").replace("%", "\\%")
+            vf.append(f"drawtext=text='{ticker}':fontfile=/usr/share/fonts/truetype/noto/NotoSansKhmer-Regular.ttf:fontcolor=white:fontsize=22:borderw=2:x=w-mod(t*100\,w+text_w):y=h*0.90")
+        filters_video = ",".join(vf) if vf else "null"
+        run_cmd(["ffmpeg", "-y", "-i", str(src), "-i", str(mix), "-vf", filters_video,
+                 "-map", "0:v:0", "-map", "1:a:0", "-c:v", "libx264", "-preset", "ultrafast",
+                 "-crf", "25", "-c:a", "aac", "-b:a", "128k", "-shortest", "-movflags", "+faststart", str(output)])
+        return {"success": True, "filename": output_name, "url": f"/outputs/{output_name}",
+                "segments": len(audio_inputs), "detected_language": info.language,
+                "voice": voice_name, "message": "វីដេអូបកប្រែរួចរាល់"}
+
+@app.post("/api/process")
+def process_endpoint(payload: ProcessRequest):
+    try:
+        return process_video(payload)
+    except Exception as e:
+        raise HTTPException(500, str(e))
+
+@app.get("/manifest.json", include_in_schema=False)
+async def manifest():
+    p = BASE_DIR / "manifest.json"
+    if not p.is_file():
+        raise HTTPException(404, "Manifest not found")
+    return FileResponse(p, media_type="application/manifest+json")
+
+@app.get("/sw.js", include_in_schema=False)
+async def service_worker():
+    p = BASE_DIR / "sw.js"
+    if not p.is_file():
+        raise HTTPException(404, "Service worker not found")
+    return FileResponse(p, media_type="application/javascript")
