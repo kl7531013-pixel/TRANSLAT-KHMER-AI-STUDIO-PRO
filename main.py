@@ -1,3 +1,4 @@
+import threading
 import asyncio
 import json
 import mimetypes
@@ -294,7 +295,6 @@ _WHISPER_LOCK = threading.Lock()
 
 # Long-running work is kept in a lightweight in-process job registry.
 # For production scale, move this registry to Redis/Celery and use a persistent worker.
-import threading
 JOBS = {}
 
 def _run_job(job_id, payload):
