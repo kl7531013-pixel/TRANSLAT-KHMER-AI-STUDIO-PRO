@@ -35,7 +35,24 @@ button{padding:9px 11px;font-size:12px}
 .notice{padding:8px;margin:7px 0;font-size:11px}
 .sub{font-size:11px}
 .footer{order:4}
-}</style></head>
+}
+/* Unified neon studio workspace */
+.layout{background:linear-gradient(145deg,#102631,#101b2b);border:1px solid #37606d;border-radius:26px;padding:10px;box-shadow:inset 0 0 24px #43e3d018,0 12px 35px #0005}
+.layout aside,.layout main{background:transparent;border:0;box-shadow:none}
+.preview{max-width:300px;width:100%;aspect-ratio:9/16;border:2px solid #42d9e6;box-shadow:0 0 22px #37d5e855,inset 0 0 20px #37d5e822}
+.rail-btn{border-radius:50%;border:2px solid #39d99e;background:linear-gradient(145deg,#102c32,#173b40);color:#80ffdb;box-shadow:0 0 12px #39d99e35,inset 0 0 10px #39d99e20}
+.rail-btn.active{background:linear-gradient(145deg,#35d9b0,#61e8d7);color:#063b3c;border-color:#a0ffeb;box-shadow:0 0 18px #39e9b599}
+@media(max-width:760px){
+.layout{grid-template-columns:54px minmax(0,1fr);gap:7px;padding:7px;border-radius:25px}
+.layout aside{grid-column:2;grid-row:1;padding:8px 5px}
+.layout main{grid-column:1/-1;grid-row:2;padding:9px 5px;background:#101c2a;border:1px solid #294455;border-radius:17px}
+.side-rail{background:transparent;border:0;box-shadow:none;padding:6px 1px;gap:9px}
+.rail-btn{width:43px;height:43px;min-width:43px;border-radius:50%;font-size:19px}
+.preview{max-width:270px;max-height:60vh;width:100%;border-radius:22px}
+.layout aside h2{text-align:center;font-size:13px}
+}
+
+</style></head>
 <body><div class="wrap">
 <header class="top"><div class="brand"><div class="logo">K</div><div><b>TRANSLAT KHMER AI STUDIO PRO</b><small>AI Video • Khmer Dubbing • 9:16 Studio</small></div></div><span class="status" id="apiStatus">● ពិនិត្យប្រព័ន្ធ</span></header>
 <nav class="tabs" aria-label="ឧបករណ៍កម្មវិធី">
