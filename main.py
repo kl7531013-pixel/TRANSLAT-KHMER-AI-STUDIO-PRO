@@ -270,12 +270,33 @@ def process_video(payload: ProcessRequest):
                 "segments": len(audio_inputs), "detected_language": info.language,
                 "voice": voice_name, "message": "វីដេអូបកប្រែរួចរាល់"}
 
+# Long-running work is kept in a lightweight in-process job registry.
+# For production scale, move this registry to Redis/Celery and use a persistent worker.
+import threading
+JOBS = {}
+
+def _run_job(job_id, payload):
+    JOBS[job_id] = {"status": "processing", "progress": 5, "message": "ចាប់ផ្ដើមដំណើរការ"}
+    try:
+        result = process_video(payload)
+        JOBS[job_id] = {"status": "completed", "progress": 100, "message": "រួចរាល់", "result": result}
+    except Exception as exc:
+        JOBS[job_id] = {"status": "failed", "progress": 0, "message": str(exc)}
+
 @app.post("/api/process")
 def process_endpoint(payload: ProcessRequest):
-    try:
-        return process_video(payload)
-    except Exception as e:
-        raise HTTPException(500, str(e))
+    job_id = uuid.uuid4().hex
+    JOBS[job_id] = {"status": "queued", "progress": 0, "message": "បានដាក់ក្នុងជួរ"}
+    thread = threading.Thread(target=_run_job, args=(job_id, payload), daemon=True)
+    thread.start()
+    return {"success": True, "job_id": job_id, "status": "queued"}
+
+@app.get("/api/jobs/{job_id}")
+async def get_job(job_id: str):
+    job = JOBS.get(job_id)
+    if not job:
+        raise HTTPException(404, "រកមិនឃើញ Job ឬ Server បាន Restart")
+    return {"success": True, "job_id": job_id, **job}
 
 @app.get("/manifest.json", include_in_schema=False)
 async def manifest():
