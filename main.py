@@ -51,10 +51,11 @@ def gemini_translate(text, source="auto"):
     # Gemini 2.5 Flash is no longer a safe default for new projects.
     # Try the configured model first, then the current cost-efficient model.
     configured_model = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
-    models = list(dict.fromkeys([configured_model, "gemini-3.5-flash-lite"]))
+    # Prefer the current low-cost/free-tier model even if Render still has an old model set.
+    models = list(dict.fromkeys(["gemini-3.5-flash-lite", configured_model]))
     prompt = ("Translate this spoken dialogue into natural conversational Khmer. Preserve meaning, "
-              "names and tone. Return only Khmer translation, no explanation.\\n"
-              f"Source language: {source}\\nText: {text}")
+              "names and tone. Return only Khmer translation, no explanation.\n"
+              f"Source language: {source}\nText: {text}")
     last = "Gemini request failed"
 
     for model in models:
@@ -111,7 +112,7 @@ def _whisper_available():
 async def ai_status():
     return {"provider": "Google Gemini", "configured": bool(gemini_keys()),
             "available_key_slots": len(gemini_keys()),
-            "model": os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")}
+            "model": "gemini-3.5-flash-lite"}
 
 @app.get("/api/ffmpeg")
 async def ffmpeg_status():
