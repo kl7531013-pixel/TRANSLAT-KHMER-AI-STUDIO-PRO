@@ -70,6 +70,15 @@ def gemini_translate(text, source="auto"):
             last = str(e)
     raise RuntimeError("Gemini keys failed: " + last)
 
+def gemini_translate_many(texts, source="auto"):
+    """Translate several short speech segments concurrently while preserving order."""
+    from concurrent.futures import ThreadPoolExecutor
+    if len(texts) <= 1:
+        return [gemini_translate(t, source) for t in texts]
+    workers = min(3, len(texts))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        return list(pool.map(lambda item: gemini_translate(item, source), texts))
+
 @app.get("/api/status")
 async def api_status():
     keys = gemini_keys()
@@ -201,10 +210,15 @@ def process_video(payload: ProcessRequest):
     except Exception as e:
         raise RuntimeError("edge-tts មិនអាចដំណើរការបាន៖ " + str(e))
 
+    global _WHISPER_MODEL
     model_size = os.getenv("WHISPER_MODEL", "tiny")
     compute = os.getenv("WHISPER_COMPUTE_TYPE", "int8")
-    model = WhisperModel(model_size, device="cpu", compute_type=compute,
-                         download_root=str(BASE_DIR / "models"))
+    if _WHISPER_MODEL is None:
+        with _WHISPER_LOCK:
+            if _WHISPER_MODEL is None:
+                _WHISPER_MODEL = WhisperModel(model_size, device="cpu", compute_type=compute,
+                                              download_root=str(BASE_DIR / "models"))
+    model = _WHISPER_MODEL
     with tempfile.TemporaryDirectory(dir=str(BASE_DIR)) as td:
         work = Path(td)
         wav = work / "source.wav"
@@ -216,25 +230,29 @@ def process_video(payload: ProcessRequest):
             raise RuntimeError("មិនបានរកឃើញសំឡេងនិយាយក្នុងវីដេអូ")
         srt = work / "khmer.srt"
         voice_name = ("km-KH-PisethNeural" if payload.voice == "male" else "km-KH-SreymomNeural")
+        valid_segments = [seg for seg in segments if seg.text.strip()]
+        source_texts = [seg.text.strip() for seg in valid_segments]
+        language = payload.source_language if payload.source_language != "auto" else (info.language or "auto")
+
+        # Run a small number of translation requests in parallel; keep original segment order.
+        translated_texts = gemini_translate_many(source_texts, language)
         audio_inputs = []
+        audio_tasks = []
         with srt.open("w", encoding="utf-8") as sf:
-            for i, seg in enumerate(segments):
-                original = seg.text.strip()
-                if not original:
-                    continue
-                translated = gemini_translate(original, payload.source_language if payload.source_language != "auto" else (info.language or "auto"))
-                sf.write(f"{len(audio_inputs)+1}\n{srt_time(seg.start)} --> {srt_time(seg.end)}\n{translated}\n\n")
-                mp3 = work / f"voice_{len(audio_inputs):05}.mp3"
-                async def make_tts(text, path):
-                    communicate = edge_tts.Communicate(text, voice_name)
-                    await communicate.save(str(path))
-                try:
-                    asyncio.run(make_tts(translated, mp3))
-                except RuntimeError:
-                    loop = asyncio.new_event_loop()
-                    loop.run_until_complete(make_tts(translated, mp3))
-                    loop.close()
+            for i, (seg, translated) in enumerate(zip(valid_segments, translated_texts)):
+                sf.write(f"{i+1}\n{srt_time(seg.start)} --> {srt_time(seg.end)}\n{translated}\n\n")
+                mp3 = work / f"voice_{i:05}.mp3"
                 audio_inputs.append((float(seg.start), mp3))
+                audio_tasks.append((translated, mp3))
+
+        async def make_tts_batch():
+            semaphore = asyncio.Semaphore(3)
+            async def one(text, path):
+                async with semaphore:
+                    await edge_tts.Communicate(text, voice_name).save(str(path))
+            await asyncio.gather(*(one(text, path) for text, path in audio_tasks))
+
+        asyncio.run(make_tts_batch())
         if not audio_inputs:
             raise RuntimeError("មិនមានសំឡេងខ្មែរដែលអាចបង្កើតបាន")
         mix = work / "khmer_audio.m4a"
@@ -269,6 +287,10 @@ def process_video(payload: ProcessRequest):
         return {"success": True, "filename": output_name, "url": f"/outputs/{output_name}",
                 "segments": len(audio_inputs), "detected_language": info.language,
                 "voice": voice_name, "message": "វីដេអូបកប្រែរួចរាល់"}
+
+# Reuse the speech model between jobs to avoid repeated model loading.
+_WHISPER_MODEL = None
+_WHISPER_LOCK = threading.Lock()
 
 # Long-running work is kept in a lightweight in-process job registry.
 # For production scale, move this registry to Redis/Celery and use a persistent worker.
