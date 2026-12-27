@@ -112,7 +112,7 @@ def _whisper_available():
 async def ai_status():
     return {"provider": "Google Gemini", "configured": bool(gemini_keys()),
             "available_key_slots": len(gemini_keys()),
-            "model": "gemini-3.5-flash-lite"}
+            "model": os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()}
 
 @app.get("/api/ffmpeg")
 async def ffmpeg_status():
@@ -285,8 +285,9 @@ def process_video(payload: ProcessRequest):
                 )
 
             semaphore = asyncio.Semaphore(1)
+            used_voices = []
             async def one(text, path):
-                clean = " ".join(str(text).replace("\\x00", " ").split()).strip()
+                clean = " ".join(str(text).replace("\\x00", " ").replace("\x00", " ").split()).strip()
                 if not clean:
                     raise RuntimeError("អត្ថបទខ្មែរទទេ មិនអាចបង្កើតសំឡេងបាន")
                 last_error = None
@@ -299,6 +300,7 @@ def process_video(payload: ProcessRequest):
                                     clean, voice, rate="+0%", volume="+0%"
                                 ).save(str(path))
                                 if path.is_file() and path.stat().st_size > 1024:
+                                    used_voices.append(voice)
                                     return voice
                                 last_error = "Edge-TTS បានបញ្ចប់ ប៉ុន្តែគ្មានទិន្នន័យសំឡេង"
                             except Exception as exc:
@@ -312,8 +314,9 @@ def process_video(payload: ProcessRequest):
             # Sequential requests reduce throttling and empty-audio failures.
             for text, path in audio_tasks:
                 await one(text, path)
+            return used_voices
 
-        asyncio.run(make_tts_batch())
+        used_voices = asyncio.run(make_tts_batch())
         if not audio_inputs:
             raise RuntimeError("មិនមានសំឡេងខ្មែរដែលអាចបង្កើតបាន")
         mix = work / "khmer_audio.m4a"
@@ -347,7 +350,8 @@ def process_video(payload: ProcessRequest):
                  "-crf", "25", "-c:a", "aac", "-b:a", "128k", "-shortest", "-movflags", "+faststart", str(output)])
         return {"success": True, "filename": output_name, "url": f"/outputs/{output_name}",
                 "segments": len(audio_inputs), "detected_language": info.language,
-                "voice": voice_name, "message": "វីដេអូបកប្រែរួចរាល់"}
+                "voice": (used_voices[0] if used_voices else voice_name),
+                "message": "វីដេអូបកប្រែរួចរាល់"}
 
 # Reuse the speech model between jobs to avoid repeated model loading.
 _WHISPER_MODEL = None
