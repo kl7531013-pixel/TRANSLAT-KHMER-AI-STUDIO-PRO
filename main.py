@@ -306,8 +306,19 @@ def process_video(payload: ProcessRequest):
                             except Exception as exc:
                                 last_error = str(exc)
                             await asyncio.sleep(0.8 * (attempt + 1))
+                # Free fallback: Google Translate TTS supports Khmer even when
+                # Microsoft Edge neural voices return an empty audio stream.
+                try:
+                    from gtts import gTTS
+                    path.unlink(missing_ok=True)
+                    await asyncio.to_thread(gTTS(text=clean, lang="km", slow=False).save, str(path))
+                    if path.is_file() and path.stat().st_size > 512:
+                        used_voices.append("Google Translate TTS (km)")
+                        return "Google Translate TTS (km)"
+                except Exception as fallback_exc:
+                    last_error = f"Edge-TTS: {last_error}; Google TTS: {fallback_exc}"
                 raise RuntimeError(
-                    "បង្កើតសំឡេងខ្មែរមិនបាន។ បានសាកល្បងសំឡេង Khmer ដែលមានទាំងអស់។ "
+                    "បង្កើតសំឡេងខ្មែរមិនបាន។ Edge-TTS និង Google TTS សុទ្ធតែបរាជ័យ។ "
                     + str(last_error)
                 )
 
