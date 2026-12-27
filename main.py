@@ -262,7 +262,7 @@ def process_video(payload: ProcessRequest):
         if payload.ticker.strip():
             ticker = payload.ticker.replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'").replace("%", "\\%")
             vf.append(f"drawtext=text='{ticker}':fontfile=/usr/share/fonts/truetype/noto/NotoSansKhmer-Regular.ttf:fontcolor=white:fontsize=22:borderw=2:x=w-mod(t*100\,w+text_w):y=h*0.90")
-        filters_video = ",".join(vf) if vf else "null"
+        filters_video = ",".join(["scale=1080:1920:force_original_aspect_ratio=increase", "crop=1080:1920"] + vf)
         run_cmd(["ffmpeg", "-y", "-i", str(src), "-i", str(mix), "-vf", filters_video,
                  "-map", "0:v:0", "-map", "1:a:0", "-c:v", "libx264", "-preset", "ultrafast",
                  "-crf", "25", "-c:a", "aac", "-b:a", "128k", "-shortest", "-movflags", "+faststart", str(output)])
