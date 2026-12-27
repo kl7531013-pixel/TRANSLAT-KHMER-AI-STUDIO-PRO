@@ -201,7 +201,7 @@ def gemini_transcribe_audio(audio_path: Path, source="auto"):
         "Timestamps are seconds relative to this audio clip. Keep each utterance separate. "
         "Do not summarize or translate. Source language: " + source
     )
-    models = list(dict.fromkeys([os.getenv("GEMINI_TRANSCRIBE_MODEL", "gemini-3.5-transcribe").strip(),
+    models = list(dict.fromkeys([os.getenv("GEMINI_TRANSCRIBE_MODEL", "gemini-3.8-flash").strip(),
                                  "gemini-3.5-flash"]))
     last = "Gemini transcription failed"
     for model in models:
@@ -210,7 +210,7 @@ def gemini_transcribe_audio(audio_path: Path, source="auto"):
             try:
                 response = requests.post(url, headers={"x-goog-api-key": key},
                     json={"contents": [{"parts": [{"text": prompt},
-                        {"inline_data": {"mime_type": "audio/mpeg", "data": audio_data}}]}],
+                        {"inlineData": {"mimeType": "audio/mpeg", "data": audio_data}}]}],
                         "generationConfig": {"responseMimeType": "application/json", "maxOutputTokens": 8192}},
                     timeout=240)
                 if response.status_code == 404:
@@ -354,11 +354,13 @@ def process_video(payload: ProcessRequest):
 # Long-running work is kept in a lightweight in-process job registry.
 # For production scale, move this registry to Redis/Celery and use a persistent worker.
 JOBS = {}
+PROCESS_LOCK = threading.Lock()
 
 def _run_job(job_id, payload):
     JOBS[job_id] = {"status": "processing", "progress": 5, "message": "ចាប់ផ្ដើមដំណើរការ"}
     try:
-        result = process_video(payload)
+        with PROCESS_LOCK:
+            result = process_video(payload)
         JOBS[job_id] = {"status": "completed", "progress": 100, "message": "រួចរាល់", "result": result}
     except Exception as exc:
         JOBS[job_id] = {"status": "failed", "progress": 0, "message": str(exc)}
