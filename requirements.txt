@@ -1,0 +1,11 @@
+fastapi
+uvicorn[standard]
+python-multipart
+opencv-python-headless
+Pillow
+pydantic
+requests
+python-dotenv
+google-generativeai
+faster-whisper
+edge-tts
