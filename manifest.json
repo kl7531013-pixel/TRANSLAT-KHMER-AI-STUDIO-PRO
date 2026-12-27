@@ -1,0 +1,11 @@
+{
+  "name": "TRANSLAT KHMER AI STUDIO PRO",
+  "short_name": "Khmer AI Studio",
+  "description": "AI video translation and Khmer dubbing studio",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#090d18",
+  "theme_color": "#090d18",
+  "orientation": "portrait",
+  "icons": []
+}
