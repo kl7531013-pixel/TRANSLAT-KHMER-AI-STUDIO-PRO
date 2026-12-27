@@ -262,8 +262,9 @@ def process_video(payload: ProcessRequest):
             # Discover voices at runtime: Edge-TTS voice availability can change.
             try:
                 available = await edge_tts.list_voices()
-            except Exception as exc:
-                raise RuntimeError("មិនអាចភ្ជាប់ Edge-TTS ដើម្បីពិនិត្យសំឡេងបាន៖ " + str(exc))
+            except Exception:
+                # Voice discovery is optional: Google TTS fallback can still work.
+                available = []
 
             khmer_voices = [
                 v for v in available
@@ -278,12 +279,8 @@ def process_video(payload: ProcessRequest):
             preferred += [v["Name"] for v in khmer_voices]
             # Preserve order and remove duplicate voice names.
             candidates = list(dict.fromkeys(preferred))
-            if not khmer_voices:
-                raise RuntimeError(
-                    "Edge-TTS មិនបានផ្ដល់សំឡេង Khmer (km-KH) នៅពេលនេះទេ។ "
-                    "សូមសាកល្បងម្ដងទៀតពេលសេវាសំឡេងដំណើរការ។"
-                )
-
+            # Do not stop here when Edge has no Khmer voices. The per-segment
+            # Google TTS fallback below is specifically intended for this case.
             semaphore = asyncio.Semaphore(1)
             used_voices = []
             async def one(text, path):
