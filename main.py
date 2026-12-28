@@ -17,6 +17,8 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
+import external_storage
+
 BASE_DIR = Path(__file__).resolve().parent
 # Render persistent disk is mounted at /var/data. Locally, use ./data.
 DATA_DIR = Path(os.getenv("DATA_DIR", str(BASE_DIR / "data"))).resolve()
@@ -187,6 +189,9 @@ async def upload_video(file: UploadFile = File(...)):
                 out.write(chunk)
         if total == 0:
             raise HTTPException(400, "Empty video file")
+        if external_storage.configured():
+            external_storage.upload_object(dest, "uploads/" + dest.name,
+                mimetypes.guess_type(dest.name)[0] or "application/octet-stream")
     except Exception:
         dest.unlink(missing_ok=True)
         raise
@@ -199,7 +204,14 @@ async def upload_video(file: UploadFile = File(...)):
 async def get_video(filename: str):
     safe = Path(filename).name
     p = UPLOAD_DIR / safe
-    if safe != filename or not p.is_file():
+    if safe != filename:
+        raise HTTPException(404, "Video not found")
+    if not p.is_file() and external_storage.configured():
+        try:
+            external_storage.download_object("uploads/" + safe, p)
+        except requests.RequestException:
+            pass
+    if not p.is_file():
         raise HTTPException(404, "Video not found")
     return FileResponse(p, media_type=mimetypes.guess_type(safe)[0] or "application/octet-stream")
 
@@ -485,7 +497,12 @@ def process_video(payload: ProcessRequest, progress_callback=None):
                      "-c:a", "aac", "-b:a", "128k", "-shortest", "-movflags", "+faststart", str(output)])
         if progress_callback:
             progress_callback(97, "កំពុងបញ្ចប់ និងរក្សាទុក MP4")
-        return {"success": True, "filename": output_name, "url": "/outputs/" + output_name,
+        output_url = "/outputs/" + output_name
+        if external_storage.configured():
+            external_storage.upload_object(output, "outputs/" + output_name, "video/mp4")
+            output_url = external_storage.create_signed_url("outputs/" + output_name, 7 * 24 * 3600) or output_url
+        return {"success": True, "filename": output_name, "url": output_url,
+                "storage": "supabase" if external_storage.configured() else "local",
                 "segments": len(segments), "detected_language": language, "voice": used_voice,
                 "message": "វីដេអូបកប្រែរួចរាល់"}
 
@@ -508,6 +525,11 @@ def _save_job(job_id, data):
         temp = path.with_suffix(".tmp")
         temp.write_text(json.dumps(safe_data, ensure_ascii=False), encoding="utf-8")
         temp.replace(path)
+    if external_storage.configured():
+        try:
+            external_storage.save_job(job_id, safe_data)
+        except requests.RequestException as exc:
+            print("Supabase job save failed:", str(exc))
 
 def _load_job(job_id):
     # Read the shared persistent file on every poll; an in-memory cache can be
@@ -521,7 +543,19 @@ def _load_job(job_id):
                 return dict(job)
             except Exception:
                 return None
-        return dict(JOBS[job_id]) if job_id in JOBS else None
+        cached = dict(JOBS[job_id]) if job_id in JOBS else None
+    if cached is not None:
+        return cached
+    if external_storage.configured():
+        try:
+            remote = external_storage.load_job(job_id)
+            if isinstance(remote, dict):
+                with JOB_LOCK:
+                    JOBS[job_id] = dict(remote)
+                return dict(remote)
+        except requests.RequestException as exc:
+            print("Supabase job load failed:", str(exc))
+    return None
 
 def _run_job(job_id, payload):
     payload_data = payload.dict()
@@ -531,6 +565,11 @@ def _run_job(job_id, payload):
         _save_job(job_id, {"status": "processing", "progress": max(1, min(99, int(value))),
                            "message": message, "payload": payload_data})
     try:
+        source_name = Path(payload.filename).name
+        source_path = UPLOAD_DIR / source_name
+        if not source_path.is_file() and external_storage.configured():
+            if not external_storage.download_object("uploads/" + source_name, source_path):
+                raise RuntimeError("រកមិនឃើញវីដេអូដើមក្នុង Supabase Storage")
         with PROCESS_LOCK:
             update_progress(3, "ចាប់ផ្ដើមដំណើរការវីដេអូ")
             result = process_video(payload, progress_callback=update_progress)
