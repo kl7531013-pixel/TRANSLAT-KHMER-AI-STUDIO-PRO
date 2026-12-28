@@ -111,10 +111,13 @@ class CloudMediaMiddleware(BaseHTTPMiddleware):
                     k: v for k, v in response.headers.items()
                     if k.lower() not in ("content-length", "content-type")
                 })
-            except Exception:
+            except Exception as exc:
                 log.exception("Could not persist uploaded video in Supabase")
-                return Response(content=body, status_code=response.status_code,
-                                media_type="application/json")
+                return JSONResponse(
+                    {"success": False, "error": "Cloud Storage upload failed",
+                     "detail": str(exc)[:300]},
+                    status_code=502,
+                )
         return response
 
 
@@ -133,6 +136,13 @@ async def storage_status():
         log.exception("Supabase health check failed")
         return {"configured": True, "provider": "Supabase", "status": "error",
                 "message": str(exc)[:300]}
+
+
+# Remove local-only recovery; the cloud recovery hook below resumes each job once.
+try:
+    main.app.router.on_startup.remove(main.resume_interrupted_jobs)
+except (ValueError, AttributeError):
+    pass
 
 
 @main.app.on_event("startup")
