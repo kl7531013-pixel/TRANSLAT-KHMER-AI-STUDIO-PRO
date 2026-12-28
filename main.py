@@ -478,10 +478,9 @@ def _save_job(job_id, data):
         temp.replace(path)
 
 def _load_job(job_id):
+    # Read the shared persistent file on every poll; an in-memory cache can be
+    # stale when Render sends requests to different worker processes.
     with JOB_LOCK:
-        job = JOBS.get(job_id)
-        if job is not None:
-            return dict(job)
         path = _job_file(job_id)
         if path.is_file():
             try:
@@ -490,7 +489,7 @@ def _load_job(job_id):
                 return dict(job)
             except Exception:
                 return None
-    return None
+        return dict(JOBS[job_id]) if job_id in JOBS else None
 
 def _run_job(job_id, payload):
     payload_data = payload.dict()
