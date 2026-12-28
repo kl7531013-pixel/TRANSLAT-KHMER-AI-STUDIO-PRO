@@ -89,8 +89,8 @@ def gemini_translate(text, source="auto"):
 
     raise RuntimeError("Gemini keys/models failed: " + last)
 
-def gemini_translate_many(texts, source="auto"):
-    """Translate indexed batches concurrently while preserving original order."""
+def gemini_translate_many(texts, source="auto", visual_context=""):
+    """Translate indexed batches concurrently while preserving original order and scene context."""
     from concurrent.futures import ThreadPoolExecutor
     if not texts:
         return []
@@ -109,6 +109,8 @@ def gemini_translate_many(texts, source="auto"):
             "Preserve meaning, names, tone and order. Do not merge or omit items. "
             'Return ONLY valid JSON: {"translations":[{"id":0,"text":"Khmer translation"}]}. '
             "Use every input id exactly once. Source language: " + source +
+            "\\nVIDEO SCENE / CHARACTER CONTEXT (use only when relevant; never invent facts): " +
+            (visual_context or "Not available") +
             "\\nINPUT JSON:\\n" + json.dumps(numbered, ensure_ascii=False)
         )
         last_error = "Gemini batch translation failed"
@@ -279,9 +281,11 @@ def srt_time(seconds):
 def gemini_transcribe_audio(audio_path: Path, source="auto"):
     audio_data = base64.b64encode(audio_path.read_bytes()).decode("ascii")
     prompt = (
-        "Transcribe spoken dialogue and return ONLY JSON: "
-        '{"language":"English","segments":[{"start":0.0,"end":3.0,"text":"spoken words"}]}. '
+        "Transcribe every spoken line and return ONLY JSON: "
+        '{"language":"English","segments":[{"start":0.0,"end":3.0,"speaker":"SPEAKER_1","emotion":"neutral","text":"spoken words"}]}. '
         "Timestamps are seconds relative to this audio clip. Keep each utterance separate. "
+        "Assign stable speaker IDs (SPEAKER_1, SPEAKER_2...) by voice identity across this clip; "
+        "do not create a new speaker for the same voice. Note emotion briefly. "
         "Do not summarize or translate. Source language: " + source
     )
     models = list(dict.fromkeys([os.getenv("GEMINI_TRANSCRIBE_MODEL", "gemini-3.8-flash").strip(),
@@ -313,7 +317,9 @@ def gemini_transcribe_audio(audio_path: Path, source="auto"):
                     start = max(0.0, float(row.get("start", 0)))
                     end = max(start + 0.1, float(row.get("end", start + 2)))
                     if text:
-                        result.append({"start": start, "end": end, "text": text})
+                        result.append({"start": start, "end": end, "text": text,
+                                       "speaker": str(row.get("speaker", "SPEAKER_1")),
+                                       "emotion": str(row.get("emotion", "neutral"))})
                 return result, data.get("language", source)
             except Exception as exc:
                 last = str(exc)
@@ -390,6 +396,57 @@ def remove_original_text_video(source: Path, destination: Path, progress_callbac
     return detected_regions
 
 
+def gemini_analyze_video_frames(video_path: Path, duration: float, work: Path, progress_callback=None) -> str:
+    """Sample keyframes and ask Gemini Vision for scene, visible-character and role context."""
+    frames = []
+    # Keep requests small for Render Free: up to 8 keyframes, JPEG thumbnails.
+    sample_count = min(8, max(2, int(duration // 12) + 1))
+    for index in range(sample_count):
+        timestamp = min(max(0.0, duration - 0.2), index * duration / max(1, sample_count - 1))
+        frame_path = work / ("scene_" + str(index) + ".jpg")
+        try:
+            run_cmd(["ffmpeg", "-y", "-ss", str(timestamp), "-i", str(video_path),
+                     "-frames:v", "1", "-vf", "scale=640:-2", "-q:v", "6", str(frame_path)])
+            if frame_path.is_file() and frame_path.stat().st_size > 500:
+                frames.append((timestamp, frame_path))
+        except Exception as exc:
+            print("Scene frame extraction failed:", str(exc))
+    if not frames:
+        return ""
+    prompt = (
+        "Analyze these video keyframes in chronological order. Return concise plain text in English. "
+        "Identify scene/location changes with approximate timestamps, visible characters, their apparent "
+        "story roles only when visually supported (for example host, customer, narrator, police officer), "
+        "and notable actions/objects. Do not guess real identities, relationships, or unseen facts. "
+        "This is visual context to improve dialogue translation, not a replacement for audio transcription."
+    )
+    parts = [{"text": prompt}]
+    for timestamp, frame_path in frames:
+        parts.append({"text": "Frame at " + str(round(timestamp, 1)) + " seconds"})
+        parts.append({"inlineData": {"mimeType": "image/jpeg",
+                                    "data": base64.b64encode(frame_path.read_bytes()).decode("ascii")}})
+    for model in list(dict.fromkeys([os.getenv("GEMINI_VISION_MODEL", "gemini-3.5-flash-lite").strip(),
+                                     "gemini-3.5-flash-lite"])):
+        for key in gemini_keys():
+            try:
+                response = requests.post(
+                    "https://generativelanguage.googleapis.com/v1beta/models/" + model + ":generateContent",
+                    headers={"x-goog-api-key": key},
+                    json={"contents": [{"parts": parts}],
+                          "generationConfig": {"temperature": 0.1, "maxOutputTokens": 1200}},
+                    timeout=90)
+                if response.status_code in (401, 403, 404, 429, 500, 502, 503, 504):
+                    continue
+                response.raise_for_status()
+                candidates = response.json().get("candidates", [])
+                answer = "".join(p.get("text", "") for p in candidates[0].get("content", {}).get("parts", [])) if candidates else ""
+                if answer.strip():
+                    return answer.strip()[:6000]
+            except Exception as exc:
+                print("Gemini scene analysis failed:", str(exc))
+    return ""
+
+
 def process_video(payload: ProcessRequest, progress_callback=None):
     if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
         raise RuntimeError("FFmpeg/FFprobe មិនទាន់ដំឡើងនៅ Server")
@@ -414,6 +471,9 @@ def process_video(payload: ProcessRequest, progress_callback=None):
             elif progress_callback:
                 progress_callback(8, "មិនរកឃើញអក្សរដើមដែលអាចស្គេនបាន — បន្តដោយវីដេអូដើម")
         duration = media_duration(working_src)
+        if progress_callback:
+            progress_callback(9, "AI កំពុងវិភាគឈុតឆាក ទីតាំង និងតួអង្គក្នុងវីដេអូ")
+        visual_context = gemini_analyze_video_frames(working_src, duration, work, progress_callback)
         # Shorter audio chunks reduce peak RAM while encoding audio as base64 for Gemini.
         chunk_seconds = max(60, min(180, int(payload.segment_minutes) * 60))
         segments = []
@@ -443,7 +503,7 @@ def process_video(payload: ProcessRequest, progress_callback=None):
             raise RuntimeError("មិនបានរកឃើញសំឡេងនិយាយក្នុងវីដេអូ")
         if progress_callback:
             progress_callback(48, "កំពុងបកប្រែអត្ថបទជាភាសាខ្មែរ")
-        translated = gemini_translate_many([x["text"] for x in segments], language)
+        translated = gemini_translate_many([x["text"] for x in segments], language, visual_context)
         if progress_callback:
             progress_callback(62, "បកប្រែរួចរាល់ កំពុងរៀបចំ Subtitle")
         srt = work / "khmer.srt"
@@ -577,7 +637,9 @@ def process_video(payload: ProcessRequest, progress_callback=None):
             output_url = external_storage.create_signed_url("outputs/" + output_name, 7 * 24 * 3600) or output_url
         return {"success": True, "filename": output_name, "url": output_url,
                 "storage": "supabase" if external_storage.configured() else "local",
-                "segments": len(segments), "detected_language": language, "voice": used_voice, "ocr_regions_removed": ocr_regions,
+                "segments": len(segments), "detected_language": language, "voice": used_voice,
+                "speakers": sorted(set(x.get("speaker", "SPEAKER_1") for x in segments)),
+                "scene_analysis": bool(visual_context), "ocr_regions_removed": ocr_regions,
                 "message": "វីដេអូបកប្រែរួចរាល់"}
 
 # Job state is mirrored to small JSON files so status polling works across
