@@ -1,4 +1,5 @@
 import threading
+import time
 import asyncio
 import base64
 import json
@@ -278,18 +279,26 @@ def srt_time(seconds):
     s, ms = divmod(ms, 1000)
     return f"{h:02}:{m:02}:{s:02},{ms:03}"
 
-def gemini_transcribe_audio(audio_path: Path, source="auto"):
+def gemini_transcribe_audio(audio_path: Path, source="auto", visual_context=""):
     audio_data = base64.b64encode(audio_path.read_bytes()).decode("ascii")
     prompt = (
         "Transcribe every spoken line and return ONLY JSON: "
-        '{"language":"English","segments":[{"start":0.0,"end":3.0,"speaker":"SPEAKER_1","emotion":"neutral","text":"spoken words"}]}. '
+        '{"language":"English","segments":[{"start":0.0,"end":3.0,"speaker":"SPEAKER_1","role":"unknown","voice_description":"clear mid-pitched voice","emotion":"neutral","text":"spoken words"}]}. '
         "Timestamps are seconds relative to this audio clip. Keep each utterance separate. "
         "Assign stable speaker IDs (SPEAKER_1, SPEAKER_2...) by voice identity across this clip; "
         "do not create a new speaker for the same voice. Note emotion briefly. "
-        "Do not summarize or translate. Source language: " + source
+        "For each speaker, add a concise role field only when supported by the visual context; "
+        "otherwise use 'unknown'. Add a short voice_description based on the audio only. "
+        "Do not infer a person's identity, gender, or relationship from appearance. "
+        "Do not summarize or translate. Source language: " + source +
+        "\\nVIDEO SCENE AND CHARACTER CONTEXT (use cautiously; never invent): " +
+        (visual_context or "Not available")
     )
-    models = list(dict.fromkeys([os.getenv("GEMINI_TRANSCRIBE_MODEL", "gemini-3.8-flash").strip(),
-                                 "gemini-3.5-flash-lite"]))
+    # Prefer the configured audio-capable Gemini model, then try a distinct fallback.
+    models = list(dict.fromkeys([
+        os.getenv("GEMINI_TRANSCRIBE_MODEL", "gemini-2.5-flash").strip(),
+        "gemini-2.5-flash-lite"
+    ]))
     last = "Gemini transcription failed"
     for model in models:
         url = "https://generativelanguage.googleapis.com/v1beta/models/" + model + ":generateContent"
@@ -319,6 +328,8 @@ def gemini_transcribe_audio(audio_path: Path, source="auto"):
                     if text:
                         result.append({"start": start, "end": end, "text": text,
                                        "speaker": str(row.get("speaker", "SPEAKER_1")),
+                                       "speaker_role": str(row.get("role", "unknown")),
+                                       "voice_description": str(row.get("voice_description", "")),
                                        "emotion": str(row.get("emotion", "neutral"))})
                 return result, data.get("language", source)
             except Exception as exc:
@@ -487,7 +498,7 @@ def process_video(payload: ProcessRequest, progress_callback=None):
             run_cmd(["ffmpeg", "-y", "-ss", str(offset), "-i", str(working_src), "-t", str(length),
                      "-vn", "-ac", "1", "-ar", "16000", "-b:a", "48k", str(audio)])
             if audio.exists() and audio.stat().st_size > 256:
-                found, detected = gemini_transcribe_audio(audio, payload.source_language)
+                found, detected = gemini_transcribe_audio(audio, payload.source_language, visual_context)
                 if language == "auto" and detected:
                     language = detected
                 for row in found:
@@ -527,30 +538,44 @@ def process_video(payload: ProcessRequest, progress_callback=None):
         # Generate short Khmer voice clips concurrently (bounded to 3 workers for 512MB RAM).
         from concurrent.futures import ThreadPoolExecutor
         unique_voices = list(dict.fromkeys(voices))
+        tts_progress_lock = threading.Lock()
+        tts_progress = {"done": 0}
         def make_voice_clip(item):
             i, text = item
             raw = work / ("raw_" + str(i) + ".mp3")
             clean = " ".join(text.split())
             chosen = None
+            last_error = None
             for voice in unique_voices:
                 try:
                     asyncio.run(edge_tts.Communicate(clean, voice, rate="+0%", volume="+0%").save(str(raw)))
                     if raw.exists() and raw.stat().st_size > 512:
                         chosen = voice
                         break
-                except Exception:
+                except Exception as exc:
+                    last_error = exc
                     raw.unlink(missing_ok=True)
             if chosen is None:
-                from gtts import gTTS
-                asyncio.run(asyncio.to_thread(gTTS(text=clean, lang="km").save, str(raw)))
+                try:
+                    from gtts import gTTS
+                    asyncio.run(asyncio.to_thread(gTTS(text=clean, lang="km").save, str(raw)))
+                except Exception as exc:
+                    raise RuntimeError("បង្កើតសំឡេងខ្មែរមិនបាន: " + str(exc)) from last_error
                 if not raw.exists() or raw.stat().st_size < 256:
                     raise RuntimeError("បង្កើតសំឡេងខ្មែរមិនបាន")
                 chosen = "Google Translate TTS (km)"
+            with tts_progress_lock:
+                tts_progress["done"] += 1
+                done = tts_progress["done"]
+            if progress_callback:
+                progress_callback(68 + int(14 * done / max(1, len(translated))),
+                                  f"កំពុងបង្កើតសំឡេងខ្មែរ៖ {done}/{len(translated)} ឃ្លា")
             return i, raw, chosen
         if progress_callback:
             progress_callback(68, "កំពុងបង្កើតសំឡេងនិយាយខ្មែរ")
-        # Generate one voice clip at a time to avoid simultaneous TTS memory spikes.
-        with ThreadPoolExecutor(max_workers=1) as pool:
+        # TTS requests are network-bound. A small bounded pool speeds up short videos
+        # without running multiple FFmpeg encoders or exceeding the server RAM budget.
+        with ThreadPoolExecutor(max_workers=min(3, max(1, len(translated)))) as pool:
             voice_files = list(pool.map(make_voice_clip, enumerate(translated)))
         if progress_callback:
             progress_callback(84, "សំឡេងខ្មែររួចរាល់ កំពុងបញ្ចូលក្នុងវីដេអូ")
@@ -639,6 +664,21 @@ def process_video(payload: ProcessRequest, progress_callback=None):
                 "storage": "supabase" if external_storage.configured() else "local",
                 "segments": len(segments), "detected_language": language, "voice": used_voice,
                 "speakers": sorted(set(x.get("speaker", "SPEAKER_1") for x in segments)),
+                "speaker_details": [
+                    {"id": speaker,
+                     "role": next((x.get("speaker_role", "unknown") for x in segments
+                                   if x.get("speaker") == speaker and x.get("speaker_role", "unknown") != "unknown"), "unknown"),
+                     "voice_description": next((x.get("voice_description", "") for x in segments
+                                                if x.get("speaker") == speaker and x.get("voice_description")), "")}
+                    for speaker in sorted(set(x.get("speaker", "SPEAKER_1") for x in segments))
+                ],
+                "transcript_segments": [
+                    {"start": round(x["start"], 2), "end": round(x["end"], 2),
+                     "speaker": x.get("speaker", "SPEAKER_1"), "role": x.get("speaker_role", "unknown"),
+                     "emotion": x.get("emotion", "neutral"), "source_text": x["text"],
+                     "khmer_text": translated[i]}
+                    for i, x in enumerate(segments)
+                ],
                 "scene_analysis": bool(visual_context), "ocr_regions_removed": ocr_regions,
                 "message": "វីដេអូបកប្រែរួចរាល់"}
 
@@ -712,10 +752,26 @@ def _run_job(job_id, payload):
             restored = external_storage.download_object("uploads/" + source_name, source_path)
             if not restored or not source_path.is_file():
                 raise RuntimeError("មិនអាចស្ដារវីដេអូពី Supabase Storage បានទេ។ សូមពិនិត្យ Bucket និង Secret Key រួច Upload ម្ដងទៀត")
-        update_progress(3, "ឯកសាររួចរាល់៖ កំពុងរង់ចាំម៉ាស៊ីនដំណើរការ...")
-        with PROCESS_LOCK:
+        # A single Render instance processes one video at a time to protect RAM.
+        # Keep waiting jobs explicitly queued (not "processing") so the UI does not
+        # imply that transcription has started while another video owns the lock.
+        wait_started = time.monotonic()
+        waited = 0
+        _save_job(job_id, {"status": "queued", "progress": 3,
+                           "message": "ឯកសាររួចរាល់៖ កំពុងរង់ចាំម៉ាស៊ីនដំណើរការ...",
+                           "queue_wait_seconds": waited, "payload": payload_data})
+        while not PROCESS_LOCK.acquire(timeout=5):
+            waited = int(time.monotonic() - wait_started)
+            if waited >= 900:
+                raise RuntimeError("ការងារនៅក្នុងជួរលើស 15 នាទី ព្រោះមានវីដេអូមួយកំពុងដំណើរការ។ សូមពិនិត្យ Job មុន ឬសាកម្ដងទៀត។")
+            _save_job(job_id, {"status": "queued", "progress": 3,
+                               "message": "កំពុងរង់ចាំវីដេអូមុនបញ្ចប់ ដើម្បីចាប់ផ្ដើមការបកប្រែ...",
+                               "queue_wait_seconds": waited, "payload": payload_data})
+        try:
             update_progress(4, "ចាប់ផ្ដើមស្ដាប់សំឡេង និងដំណើរការវីដេអូ")
             result = process_video(payload, progress_callback=update_progress)
+        finally:
+            PROCESS_LOCK.release()
         _save_job(job_id, {"status": "completed", "progress": 100, "message": "រួចរាល់",
                            "result": result, "payload": payload_data})
     except Exception as exc:
