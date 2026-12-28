@@ -241,7 +241,19 @@ class ProcessRequest(BaseModel):
     blur_h: float | None = None
 
 def run_cmd(args):
-    p = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    # Keep every FFmpeg subprocess within the Render Free memory budget.
+    # Limit filter and codec threads for audio extraction, TTS conversion and export.
+    command = list(args)
+    if command and Path(command[0]).name == "ffmpeg":
+        if "-filter_threads" not in command:
+            command[1:1] = ["-filter_threads", "1", "-filter_complex_threads", "1"]
+        if "-threads" not in command:
+            # The final argument is the output path for all FFmpeg calls in this app.
+            command.insert(max(1, len(command) - 1), "-threads")
+            command.insert(max(1, len(command) - 1), "1")
+    env = os.environ.copy()
+    env.update({"OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1", "MKL_NUM_THREADS": "1"})
+    p = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
     if p.returncode:
         raise RuntimeError((p.stderr or "Processing command failed")[-2500:])
     return p.stdout
@@ -316,7 +328,7 @@ def process_video(payload: ProcessRequest, progress_callback=None):
     with tempfile.TemporaryDirectory(dir=str(DATA_DIR)) as td:
         work = Path(td)
         duration = media_duration(src)
-        chunk_seconds = max(60, min(600, int(payload.segment_minutes) * 60))
+        # Shorter audio chunks reduce peak RAM while encoding audio as base64 for Gemini.\n        chunk_seconds = max(60, min(180, int(payload.segment_minutes) * 60))
         segments = []
         language = payload.source_language
         audio_chunks = max(1, (int(duration) + chunk_seconds - 1) // chunk_seconds)
