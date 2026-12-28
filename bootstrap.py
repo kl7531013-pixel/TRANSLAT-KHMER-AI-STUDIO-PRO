@@ -64,6 +64,18 @@ class CloudMediaMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request, call_next):
         path = request.url.path
 
+        # Retry may be requested before the original upload has been restored.
+        if cloud.configured() and path.startswith("/api/jobs/") and path.endswith("/retry"):
+            job_id = path.split("/")[-2]
+            try:
+                saved = cloud.load_job(job_id) or {}
+                payload = saved.get("payload") or {}
+                filename = Path(str(payload.get("filename", ""))).name
+                if filename and not (main.UPLOAD_DIR / filename).is_file():
+                    cloud.download_object("uploads/" + filename, main.UPLOAD_DIR / filename)
+            except Exception:
+                log.exception("Could not restore source video for retry job %s", job_id)
+
         # Restore media from the private bucket after an instance restart.
         if cloud.configured() and path.startswith("/api/video/"):
             filename = Path(path.rsplit("/", 1)[-1]).name
@@ -107,6 +119,20 @@ class CloudMediaMiddleware(BaseHTTPMiddleware):
 
 
 main.app.add_middleware(CloudMediaMiddleware)
+
+
+@main.app.get("/api/storage/status")
+async def storage_status():
+    if not cloud.configured():
+        return {"configured": False, "provider": "Supabase", "status": "missing_credentials"}
+    try:
+        cloud.list_jobs(limit=1)
+        return {"configured": True, "provider": "Supabase", "status": "connected",
+                "bucket": cloud._bucket()}
+    except Exception as exc:
+        log.exception("Supabase health check failed")
+        return {"configured": True, "provider": "Supabase", "status": "error",
+                "message": str(exc)[:300]}
 
 
 @main.app.on_event("startup")
