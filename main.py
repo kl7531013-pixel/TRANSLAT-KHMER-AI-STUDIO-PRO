@@ -283,7 +283,7 @@ def gemini_transcribe_audio(audio_path: Path, source="auto", visual_context=""):
     audio_data = base64.b64encode(audio_path.read_bytes()).decode("ascii")
     prompt = (
         "Transcribe every spoken line and return ONLY JSON: "
-        '{"language":"English","segments":[{"start":0.0,"end":3.0,"speaker":"SPEAKER_1","emotion":"neutral","text":"spoken words"}]}. '
+        '{"language":"English","segments":[{"start":0.0,"end":3.0,"speaker":"SPEAKER_1","role":"unknown","voice_description":"clear mid-pitched voice","emotion":"neutral","text":"spoken words"}]}. '
         "Timestamps are seconds relative to this audio clip. Keep each utterance separate. "
         "Assign stable speaker IDs (SPEAKER_1, SPEAKER_2...) by voice identity across this clip; "
         "do not create a new speaker for the same voice. Note emotion briefly. "
