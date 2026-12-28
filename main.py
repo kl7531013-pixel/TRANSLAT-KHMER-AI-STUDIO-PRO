@@ -545,6 +545,45 @@ async def resume_interrupted_jobs():
         except Exception:
             continue
 
+@app.get("/api/history")
+async def get_history():
+    items = []
+    for state_file in sorted(JOB_DIR.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True):
+        try:
+            job_id = state_file.stem
+            data = json.loads(state_file.read_text(encoding="utf-8"))
+            result = data.get("result") or {}
+            payload = data.get("payload") or {}
+            items.append({"job_id": job_id, "status": data.get("status", "unknown"),
+                          "progress": data.get("progress", 0), "message": data.get("message", ""),
+                          "filename": result.get("filename", ""), "url": result.get("url", ""),
+                          "source_filename": payload.get("filename", "")})
+        except Exception:
+            continue
+        if len(items) >= 50:
+            break
+    return {"success": True, "items": items}
+
+@app.post("/api/jobs/{job_id}/retry")
+async def retry_job(job_id: str):
+    previous = _load_job(job_id)
+    if not previous:
+        raise HTTPException(404, "រកមិនឃើញ Job")
+    if previous.get("status") != "failed":
+        raise HTTPException(400, "អាចចាប់ផ្ដើមម្ដងទៀតបានតែ Job ដែលបរាជ័យ")
+    payload_data = previous.get("payload")
+    if not isinstance(payload_data, dict) or not payload_data.get("filename"):
+        raise HTTPException(400, "រកមិនឃើញវីដេអូដើម។ សូម Upload ម្ដងទៀត")
+    source_path = UPLOAD_DIR / Path(payload_data["filename"]).name
+    if not source_path.is_file():
+        raise HTTPException(410, "ឯកសារវីដេអូដើមមិនមានទៀតទេ។ សូម Upload ម្ដងទៀត")
+    new_id = uuid.uuid4().hex
+    payload = ProcessRequest(**payload_data)
+    _save_job(new_id, {"status": "queued", "progress": 0, "message": "បានដាក់ការងារឡើងវិញ",
+                       "payload": payload_data, "retry_of": job_id})
+    threading.Thread(target=_run_job, args=(new_id, payload), daemon=True).start()
+    return {"success": True, "job_id": new_id, "status": "queued"}
+
 @app.get("/manifest.json", include_in_schema=False)
 async def manifest():
     p = BASE_DIR / "manifest.json"
