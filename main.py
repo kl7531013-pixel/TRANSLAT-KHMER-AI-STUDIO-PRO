@@ -715,13 +715,21 @@ def _run_job(job_id, payload):
             restored = external_storage.download_object("uploads/" + source_name, source_path)
             if not restored or not source_path.is_file():
                 raise RuntimeError("មិនអាចស្ដារវីដេអូពី Supabase Storage បានទេ។ សូមពិនិត្យ Bucket និង Secret Key រួច Upload ម្ដងទៀត")
+        # A single Render instance processes one video at a time to protect RAM.
+        # Keep waiting jobs explicitly queued (not "processing") so the UI does not
+        # imply that transcription has started while another video owns the lock.
         wait_started = time.monotonic()
-        update_progress(3, "ឯកសាររួចរាល់៖ កំពុងរង់ចាំម៉ាស៊ីនដំណើរការ...")
+        waited = 0
+        _save_job(job_id, {"status": "queued", "progress": 3,
+                           "message": "ឯកសាររួចរាល់៖ កំពុងរង់ចាំម៉ាស៊ីនដំណើរការ...",
+                           "queue_wait_seconds": waited, "payload": payload_data})
         while not PROCESS_LOCK.acquire(timeout=5):
             waited = int(time.monotonic() - wait_started)
             if waited >= 900:
-                raise RuntimeError("មានវីដេអូមួយកំពុងដំណើរការយូរពេក។ សូមសាកម្ដងទៀតក្រោយបន្តិច")
-            update_progress(3, "កំពុងរង់ចាំវីដេអូមុនបញ្ចប់ ដើម្បីចាប់ផ្ដើមការងាររបស់អ្នក... " + str(waited) + " វិនាទី")
+                raise RuntimeError("ការងារនៅក្នុងជួរលើស 15 នាទី ព្រោះមានវីដេអូមួយកំពុងដំណើរការ។ សូមពិនិត្យ Job មុន ឬសាកម្ដងទៀត។")
+            _save_job(job_id, {"status": "queued", "progress": 3,
+                               "message": "កំពុងរង់ចាំវីដេអូមុនបញ្ចប់ ដើម្បីចាប់ផ្ដើមការបកប្រែ...",
+                               "queue_wait_seconds": waited, "payload": payload_data})
         try:
             update_progress(4, "ចាប់ផ្ដើមស្ដាប់សំឡេង និងដំណើរការវីដេអូ")
             result = process_video(payload, progress_callback=update_progress)
