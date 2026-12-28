@@ -290,7 +290,7 @@ def gemini_transcribe_audio(audio_path: Path, source="auto"):
     )
     # Use Google's speech-focused transcription model first for lower latency on short clips.
     # Fall back to the general multimodal Flash model if this model is unavailable.
-    models = list(dict.fromkeys([os.getenv("GEMINI_TRANSCRIBE_MODEL", "gemini-3.5-transcribe").strip(),
+    models = list(dict.fromkeys([os.getenv("GEMINI_TRANSCRIBE_MODEL", "gemini-3.8-flash").strip(),
                                  "gemini-3.8-flash"]))
     last = "Gemini transcription failed"
     for model in models:
@@ -714,10 +714,18 @@ def _run_job(job_id, payload):
             restored = external_storage.download_object("uploads/" + source_name, source_path)
             if not restored or not source_path.is_file():
                 raise RuntimeError("មិនអាចស្ដារវីដេអូពី Supabase Storage បានទេ។ សូមពិនិត្យ Bucket និង Secret Key រួច Upload ម្ដងទៀត")
+        wait_started = time.monotonic()
         update_progress(3, "ឯកសាររួចរាល់៖ កំពុងរង់ចាំម៉ាស៊ីនដំណើរការ...")
-        with PROCESS_LOCK:
+        while not PROCESS_LOCK.acquire(timeout=5):
+            waited = int(time.monotonic() - wait_started)
+            if waited >= 900:
+                raise RuntimeError("មានវីដេអូមួយកំពុងដំណើរការយូរពេក។ សូមសាកម្ដងទៀតក្រោយបន្តិច")
+            update_progress(3, "កំពុងរង់ចាំវីដេអូមុនបញ្ចប់ ដើម្បីចាប់ផ្ដើមការងាររបស់អ្នក... " + str(waited) + " វិនាទី")
+        try:
             update_progress(4, "ចាប់ផ្ដើមស្ដាប់សំឡេង និងដំណើរការវីដេអូ")
             result = process_video(payload, progress_callback=update_progress)
+        finally:
+            PROCESS_LOCK.release()
         _save_job(job_id, {"status": "completed", "progress": 100, "message": "រួចរាល់",
                            "result": result, "payload": payload_data})
     except Exception as exc:
