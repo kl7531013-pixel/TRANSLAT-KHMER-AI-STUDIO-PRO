@@ -619,6 +619,21 @@ async def resume_interrupted_jobs():
 @app.get("/api/history")
 async def get_history():
     items = []
+    if external_storage.configured():
+        try:
+            rows = external_storage.list_jobs(limit=50)
+            for row in rows:
+                data = row.get("data") or {}
+                result = data.get("result") or {}
+                payload = data.get("payload") or {}
+                items.append({"job_id": row.get("id"), "status": data.get("status", "unknown"),
+                              "progress": data.get("progress", 0), "message": data.get("message", ""),
+                              "filename": result.get("filename", ""), "url": result.get("url", ""),
+                              "source_filename": payload.get("filename", "")})
+            if items:
+                return {"success": True, "items": items}
+        except requests.RequestException as exc:
+            print("Supabase history load failed:", str(exc))
     for state_file in sorted(JOB_DIR.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True):
         try:
             job_id = state_file.stem
@@ -645,7 +660,13 @@ async def retry_job(job_id: str):
     payload_data = previous.get("payload")
     if not isinstance(payload_data, dict) or not payload_data.get("filename"):
         raise HTTPException(400, "រកមិនឃើញវីដេអូដើម។ សូម Upload ម្ដងទៀត")
-    source_path = UPLOAD_DIR / Path(payload_data["filename"]).name
+    source_name = Path(payload_data["filename"]).name
+    source_path = UPLOAD_DIR / source_name
+    if not source_path.is_file() and external_storage.configured():
+        try:
+            external_storage.download_object("uploads/" + source_name, source_path)
+        except requests.RequestException:
+            pass
     if not source_path.is_file():
         raise HTTPException(410, "ឯកសារវីដេអូដើមមិនមានទៀតទេ។ សូម Upload ម្ដងទៀត")
     new_id = uuid.uuid4().hex
