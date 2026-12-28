@@ -538,30 +538,44 @@ def process_video(payload: ProcessRequest, progress_callback=None):
         # Generate short Khmer voice clips concurrently (bounded to 3 workers for 512MB RAM).
         from concurrent.futures import ThreadPoolExecutor
         unique_voices = list(dict.fromkeys(voices))
+        tts_progress_lock = threading.Lock()
+        tts_progress = {"done": 0}
         def make_voice_clip(item):
             i, text = item
             raw = work / ("raw_" + str(i) + ".mp3")
             clean = " ".join(text.split())
             chosen = None
+            last_error = None
             for voice in unique_voices:
                 try:
                     asyncio.run(edge_tts.Communicate(clean, voice, rate="+0%", volume="+0%").save(str(raw)))
                     if raw.exists() and raw.stat().st_size > 512:
                         chosen = voice
                         break
-                except Exception:
+                except Exception as exc:
+                    last_error = exc
                     raw.unlink(missing_ok=True)
             if chosen is None:
-                from gtts import gTTS
-                asyncio.run(asyncio.to_thread(gTTS(text=clean, lang="km").save, str(raw)))
+                try:
+                    from gtts import gTTS
+                    asyncio.run(asyncio.to_thread(gTTS(text=clean, lang="km").save, str(raw)))
+                except Exception as exc:
+                    raise RuntimeError("បង្កើតសំឡេងខ្មែរមិនបាន: " + str(exc)) from last_error
                 if not raw.exists() or raw.stat().st_size < 256:
                     raise RuntimeError("បង្កើតសំឡេងខ្មែរមិនបាន")
                 chosen = "Google Translate TTS (km)"
+            with tts_progress_lock:
+                tts_progress["done"] += 1
+                done = tts_progress["done"]
+            if progress_callback:
+                progress_callback(68 + int(14 * done / max(1, len(translated))),
+                                  f"កំពុងបង្កើតសំឡេងខ្មែរ៖ {done}/{len(translated)} ឃ្លា")
             return i, raw, chosen
         if progress_callback:
             progress_callback(68, "កំពុងបង្កើតសំឡេងនិយាយខ្មែរ")
-        # Generate one voice clip at a time to avoid simultaneous TTS memory spikes.
-        with ThreadPoolExecutor(max_workers=1) as pool:
+        # TTS requests are network-bound. A small bounded pool speeds up short videos
+        # without running multiple FFmpeg encoders or exceeding the server RAM budget.
+        with ThreadPoolExecutor(max_workers=min(3, max(1, len(translated)))) as pool:
             voice_files = list(pool.map(make_voice_clip, enumerate(translated)))
         if progress_callback:
             progress_callback(84, "សំឡេងខ្មែររួចរាល់ កំពុងបញ្ចូលក្នុងវីដេអូ")
