@@ -41,8 +41,8 @@ def _load_job(job_id):
     return _local_load_job(job_id)
 
 
-main._save_job = _save_job
-main._load_job = _load_job
+main.__dict__["_save_job"] = _save_job
+main.__dict__["_load_job"] = _load_job
 
 # Persist final MP4 before the job is marked completed.
 _local_process_video = main.process_video
@@ -57,7 +57,7 @@ def _process_video(payload, progress_callback=None):
     return result
 
 
-main.process_video = _process_video
+main.__dict__["process_video"] = _process_video
 
 
 class CloudMediaMiddleware(BaseHTTPMiddleware):
