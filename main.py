@@ -457,14 +457,14 @@ def process_video(payload: ProcessRequest, progress_callback=None):
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
         )
         if audio_probe.returncode == 0 and audio_probe.stdout.strip():
-            run_cmd(["ffmpeg", "-y", "-i", str(src), "-i", str(dubbed),
+            run_cmd(["ffmpeg", "-y", "-filter_threads", "1", "-filter_complex_threads", "1", "-i", str(src), "-i", str(dubbed),
                      "-filter_complex", video_graph + ";[0:a:0]volume=0.18[original];[1:a:0]volume=1.0[dub];"
                                         "[original][dub]amix=inputs=2:duration=first:dropout_transition=2[aout]",
                      "-map", "[vout]", "-map", "[aout]",
                      "-c:v", "libx264", "-preset", "ultrafast", "-threads", "1", "-crf", "27",
                      "-c:a", "aac", "-b:a", "128k", "-shortest", "-movflags", "+faststart", str(output)])
         else:
-            run_cmd(["ffmpeg", "-y", "-i", str(src), "-i", str(dubbed),
+            run_cmd(["ffmpeg", "-y", "-filter_threads", "1", "-filter_complex_threads", "1", "-i", str(src), "-i", str(dubbed),
                      "-filter_complex", video_graph,
                      "-map", "[vout]", "-map", "1:a:0",
                      "-c:v", "libx264", "-preset", "ultrafast", "-threads", "1", "-crf", "27",
