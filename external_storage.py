@@ -33,11 +33,16 @@ def _bucket():
 
 def _headers(content_type="application/json"):
     key = _secret()
-    return {
+    headers = {
         "apikey": key,
-        "Authorization": "Bearer " + key,
         "Content-Type": content_type,
     }
+    # New sb_secret_* keys are API keys, not JWTs. Sending them as Bearer
+    # makes Supabase try to parse them as a JWT and return "Invalid Compact JWS".
+    # Legacy service_role keys are JWTs and still need the Authorization header.
+    if not key.startswith("sb_secret_"):
+        headers["Authorization"] = "Bearer " + key
+    return headers
 
 
 def save_job(job_id, data):
