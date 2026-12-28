@@ -641,11 +641,18 @@ def _run_job(job_id, payload):
     try:
         source_name = Path(payload.filename).name
         source_path = UPLOAD_DIR / source_name
-        if not source_path.is_file() and external_storage.configured():
-            if not external_storage.download_object("uploads/" + source_name, source_path):
-                raise RuntimeError("រកមិនឃើញវីដេអូដើមក្នុង Supabase Storage")
+        # Report recovery before any potentially slow remote-storage request.
+        update_progress(1, "កំពុងពិនិត្យ និងស្ដារឯកសារវីដេអូ...")
+        if not source_path.is_file():
+            if not external_storage.configured():
+                raise RuntimeError("រកមិនឃើញវីដេអូក្នុង Server។ សូម Upload វីដេអូម្ដងទៀត")
+            update_progress(2, "វីដេអូមិននៅក្នុង Server ទេ៖ កំពុងទាញយកពី Supabase Storage...")
+            restored = external_storage.download_object("uploads/" + source_name, source_path)
+            if not restored or not source_path.is_file():
+                raise RuntimeError("មិនអាចស្ដារវីដេអូពី Supabase Storage បានទេ។ សូមពិនិត្យ Bucket និង Secret Key រួច Upload ម្ដងទៀត")
+        update_progress(3, "ឯកសាររួចរាល់៖ កំពុងរង់ចាំម៉ាស៊ីនដំណើរការ...")
         with PROCESS_LOCK:
-            update_progress(3, "ចាប់ផ្ដើមដំណើរការវីដេអូ")
+            update_progress(4, "ចាប់ផ្ដើមស្ដាប់សំឡេង និងដំណើរការវីដេអូ")
             result = process_video(payload, progress_callback=update_progress)
         _save_job(job_id, {"status": "completed", "progress": 100, "message": "រួចរាល់",
                            "result": result, "payload": payload_data})
