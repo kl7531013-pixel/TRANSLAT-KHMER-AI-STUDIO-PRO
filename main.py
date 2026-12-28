@@ -20,8 +20,10 @@ from pydantic import BaseModel, Field
 BASE_DIR = Path(__file__).resolve().parent
 UPLOAD_DIR = BASE_DIR / "uploads"
 OUTPUT_DIR = BASE_DIR / "outputs"
+JOB_DIR = BASE_DIR / "jobs"
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+JOB_DIR.mkdir(parents=True, exist_ok=True)
 MAX_FILE_SIZE = int(os.getenv("MAX_UPLOAD_MB", "500")) * 1024 * 1024
 CHUNK_SIZE = 1024 * 1024
 ALLOWED_EXTENSIONS = {".mp4", ".mov", ".mkv", ".webm"}
@@ -454,37 +456,73 @@ def process_video(payload: ProcessRequest, progress_callback=None):
                 "segments": len(segments), "detected_language": language, "voice": used_voice,
                 "message": "វីដេអូបកប្រែរួចរាល់"}
 
-# Long-running work is kept in a lightweight in-process job registry.
-# For production scale, move this registry to Redis/Celery and use a persistent worker.
+# Job state is mirrored to small JSON files so status polling works across
+# application workers and survives a process restart (active work itself cannot survive a restart).
 JOBS = {}
+JOB_LOCK = threading.Lock()
 PROCESS_LOCK = threading.Lock()
 
+def _job_file(job_id):
+    if not job_id or not all(ch in "0123456789abcdef" for ch in job_id.lower()):
+        raise HTTPException(400, "Job ID មិនត្រឹមត្រូវ")
+    return JOB_DIR / (job_id + ".json")
+
+def _save_job(job_id, data):
+    safe_data = dict(data)
+    with JOB_LOCK:
+        JOBS[job_id] = safe_data
+        path = _job_file(job_id)
+        temp = path.with_suffix(".tmp")
+        temp.write_text(json.dumps(safe_data, ensure_ascii=False), encoding="utf-8")
+        temp.replace(path)
+
+def _load_job(job_id):
+    with JOB_LOCK:
+        job = JOBS.get(job_id)
+        if job is not None:
+            return dict(job)
+        path = _job_file(job_id)
+        if path.is_file():
+            try:
+                job = json.loads(path.read_text(encoding="utf-8"))
+                JOBS[job_id] = job
+                return dict(job)
+            except Exception:
+                return None
+    return None
+
 def _run_job(job_id, payload):
-    JOBS[job_id] = {"status": "queued", "progress": 0, "message": "កំពុងរង់ចាំ Server"}
+    _save_job(job_id, {"status": "queued", "progress": 0, "message": "កំពុងរង់ចាំ Server"})
     def update_progress(value, message):
-        JOBS[job_id] = {"status": "processing", "progress": max(1, min(99, int(value))),
-                        "message": message}
+        _save_job(job_id, {"status": "processing", "progress": max(1, min(99, int(value))),
+                           "message": message})
     try:
         with PROCESS_LOCK:
             update_progress(3, "ចាប់ផ្ដើមដំណើរការវីដេអូ")
             result = process_video(payload, progress_callback=update_progress)
-        JOBS[job_id] = {"status": "completed", "progress": 100, "message": "រួចរាល់", "result": result}
+        _save_job(job_id, {"status": "completed", "progress": 100, "message": "រួចរាល់", "result": result})
     except Exception as exc:
-        JOBS[job_id] = {"status": "failed", "progress": 0, "message": str(exc)}
+        _save_job(job_id, {"status": "failed", "progress": 0, "message": str(exc)})
 
 @app.post("/api/process")
 def process_endpoint(payload: ProcessRequest):
     job_id = uuid.uuid4().hex
-    JOBS[job_id] = {"status": "queued", "progress": 0, "message": "បានដាក់ក្នុងជួរ"}
+    _save_job(job_id, {"status": "queued", "progress": 0, "message": "បានដាក់ក្នុងជួរ"})
     thread = threading.Thread(target=_run_job, args=(job_id, payload), daemon=True)
     thread.start()
     return {"success": True, "job_id": job_id, "status": "queued"}
 
 @app.get("/api/jobs/{job_id}")
 async def get_job(job_id: str):
-    job = JOBS.get(job_id)
+    job = _load_job(job_id)
     if not job:
-        raise HTTPException(404, "រកមិនឃើញ Job ឬ Server បាន Restart")
+        raise HTTPException(404, "មិនមានព័ត៌មាន Job នេះទេ។ សូមចាប់ផ្ដើមបង្កើតវីដេអូម្តងទៀត")
+    if job.get("status") in ("queued", "processing"):
+        # A persisted active state with no live worker means the host restarted.
+        if job_id not in JOBS:
+            job = {"status": "failed", "progress": 0,
+                   "message": "Server បាន Restart ខណៈការងារកំពុងដំណើរការ។ សូមចាប់ផ្ដើមបង្កើតវីដេអូម្តងទៀត"}
+            _save_job(job_id, job)
     return {"success": True, "job_id": job_id, **job}
 
 @app.get("/manifest.json", include_in_schema=False)
