@@ -90,29 +90,27 @@ def gemini_translate(text, source="auto"):
     raise RuntimeError("Gemini keys/models failed: " + last)
 
 def gemini_translate_many(texts, source="auto"):
-    """Translate indexed batches to Khmer in fewer Gemini round trips."""
+    """Translate indexed batches concurrently while preserving original order."""
     from concurrent.futures import ThreadPoolExecutor
     if not texts:
         return []
-    results = []
-    batch_size = 15
     keys = gemini_keys()
     if not keys:
         raise RuntimeError("មិនទាន់កំណត់ GEMINI_API_KEY នៅ Render Environment ទេ")
-    configured_model = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
-    models = list(dict.fromkeys([configured_model]))
-    for start in range(0, len(texts), batch_size):
-        batch = texts[start:start + batch_size]
+    batch_size = 15
+    batches = [texts[i:i + batch_size] for i in range(0, len(texts), batch_size)]
+    models = list(dict.fromkeys([os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip(),
+                                 "gemini-3.5-flash-lite"]))
+    def translate_batch(item):
+        batch_index, batch = item
         numbered = [{"id": i, "text": str(value)} for i, value in enumerate(batch)]
         prompt = (
             "Translate every dialogue item into natural conversational Khmer. "
             "Preserve meaning, names, tone and order. Do not merge or omit items. "
-            "Return ONLY valid JSON in this exact shape: "
-            '{"translations":[{"id":0,"text":"Khmer translation"}]}. '
+            'Return ONLY valid JSON: {"translations":[{"id":0,"text":"Khmer translation"}]}. '
             "Use every input id exactly once. Source language: " + source +
             "\\nINPUT JSON:\\n" + json.dumps(numbered, ensure_ascii=False)
         )
-        translated_batch = None
         last_error = "Gemini batch translation failed"
         for model in models:
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
@@ -121,9 +119,8 @@ def gemini_translate_many(texts, source="auto"):
                     response = requests.post(
                         url, headers={"x-goog-api-key": key},
                         json={"contents": [{"parts": [{"text": prompt}]}],
-                              "generationConfig": {"temperature": 0.2, "responseMimeType": "application/json"}},
-                        timeout=90
-                    )
+                              "generationConfig": {"temperature": 0.1, "responseMimeType": "application/json"}},
+                        timeout=90)
                     if response.status_code in (401, 403, 429, 500, 502, 503, 504):
                         last_error = "Gemini HTTP " + str(response.status_code)
                         continue
@@ -135,19 +132,20 @@ def gemini_translate_many(texts, source="auto"):
                     mapped = {int(row["id"]): str(row["text"]).strip() for row in rows
                               if isinstance(row, dict) and "id" in row and row.get("text")}
                     if len(mapped) == len(batch) and all(i in mapped for i in range(len(batch))):
-                        translated_batch = [mapped[i] for i in range(len(batch))]
-                        break
+                        return batch_index, [mapped[i] for i in range(len(batch))]
                     last_error = "Gemini returned incomplete batch"
                 except Exception as exc:
                     last_error = str(exc)
-            if translated_batch is not None:
-                break
-        if translated_batch is None:
-            # Safe fallback: limited parallel single-item requests, preserving order.
-            with ThreadPoolExecutor(max_workers=3) as pool:
-                translated_batch = list(pool.map(lambda item: gemini_translate(item, source), batch))
-        results.extend(translated_batch)
-    return results
+        # Fallback for a failed batch, preserving all segment positions.
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            translated = list(pool.map(lambda value: gemini_translate(value, source), batch))
+        return batch_index, translated
+    # Small bounded concurrency improves throughput without flooding Gemini quota.
+    results = [None] * len(batches)
+    with ThreadPoolExecutor(max_workers=min(3, len(batches))) as pool:
+        for batch_index, translated in pool.map(translate_batch, enumerate(batches)):
+            results[batch_index] = translated
+    return [value for batch in results for value in batch]
 
 @app.get("/api/status")
 async def api_status():
