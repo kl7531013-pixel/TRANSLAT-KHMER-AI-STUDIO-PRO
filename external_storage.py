@@ -12,9 +12,15 @@ from urllib.parse import quote
 import requests
 
 
+def _secret():
+    # Prefer the current Supabase secret key; accept the legacy service_role
+    # key for existing projects during the transition.
+    return (os.getenv("SUPABASE_SECRET_KEY", "").strip() or
+            os.getenv("SUPABASE_SERVICE_ROLE_KEY", "").strip())
+
+
 def configured():
-    return bool(os.getenv("SUPABASE_URL", "").strip() and
-                os.getenv("SUPABASE_SERVICE_ROLE_KEY", "").strip())
+    return bool(os.getenv("SUPABASE_URL", "").strip() and _secret())
 
 
 def _base():
@@ -26,7 +32,7 @@ def _bucket():
 
 
 def _headers(content_type="application/json"):
-    key = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "").strip()
+    key = _secret()
     return {
         "apikey": key,
         "Authorization": "Bearer " + key,
