@@ -328,7 +328,8 @@ def process_video(payload: ProcessRequest, progress_callback=None):
     with tempfile.TemporaryDirectory(dir=str(DATA_DIR)) as td:
         work = Path(td)
         duration = media_duration(src)
-        # Shorter audio chunks reduce peak RAM while encoding audio as base64 for Gemini.\n        chunk_seconds = max(60, min(180, int(payload.segment_minutes) * 60))
+        # Shorter audio chunks reduce peak RAM while encoding audio as base64 for Gemini.
+        chunk_seconds = max(60, min(180, int(payload.segment_minutes) * 60))
         segments = []
         language = payload.source_language
         audio_chunks = max(1, (int(duration) + chunk_seconds - 1) // chunk_seconds)
@@ -402,7 +403,8 @@ def process_video(payload: ProcessRequest, progress_callback=None):
             return i, raw, chosen
         if progress_callback:
             progress_callback(68, "កំពុងបង្កើតសំឡេងនិយាយខ្មែរ")
-        with ThreadPoolExecutor(max_workers=3) as pool:
+        # Generate one voice clip at a time to avoid simultaneous TTS memory spikes.
+        with ThreadPoolExecutor(max_workers=1) as pool:
             voice_files = list(pool.map(make_voice_clip, enumerate(translated)))
         if progress_callback:
             progress_callback(84, "សំឡេងខ្មែររួចរាល់ កំពុងបញ្ចូលក្នុងវីដេអូ")
