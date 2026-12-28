@@ -300,7 +300,7 @@ def media_duration(path: Path) -> float:
     return float(value)
 
 
-def process_video(payload: ProcessRequest):
+def process_video(payload: ProcessRequest, progress_callback=None):
     if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
         raise RuntimeError("FFmpeg/FFprobe មិនទាន់ដំឡើងនៅ Server")
     source = Path(payload.filename).name
@@ -316,7 +316,8 @@ def process_video(payload: ProcessRequest):
         chunk_seconds = max(60, min(600, int(payload.segment_minutes) * 60))
         segments = []
         language = payload.source_language
-        for offset in range(0, int(duration) + 1, chunk_seconds):
+        audio_chunks = max(1, (int(duration) + chunk_seconds - 1) // chunk_seconds)
+        for chunk_index, offset in enumerate(range(0, int(duration) + 1, chunk_seconds)):
             length = min(chunk_seconds, duration - offset)
             if length <= 0:
                 break
@@ -332,10 +333,17 @@ def process_video(payload: ProcessRequest):
                     row["end"] += offset
                     segments.append(row)
             audio.unlink(missing_ok=True)
+            if progress_callback:
+                progress_callback(10 + int(35 * (chunk_index + 1) / audio_chunks),
+                                  f"កំពុងស្ដាប់សំឡេង៖ ផ្នែក {chunk_index + 1}/{audio_chunks}")
         segments.sort(key=lambda x: x["start"])
         if not segments:
             raise RuntimeError("មិនបានរកឃើញសំឡេងនិយាយក្នុងវីដេអូ")
+        if progress_callback:
+            progress_callback(48, "កំពុងបកប្រែអត្ថបទជាភាសាខ្មែរ")
         translated = gemini_translate_many([x["text"] for x in segments], language)
+        if progress_callback:
+            progress_callback(62, "បកប្រែរួចរាល់ កំពុងរៀបចំ Subtitle")
         srt = work / "khmer.srt"
         with srt.open("w", encoding="utf-8") as sf:
             for i, (seg, text) in enumerate(zip(segments, translated), 1):
@@ -377,8 +385,12 @@ def process_video(payload: ProcessRequest):
                     raise RuntimeError("បង្កើតសំឡេងខ្មែរមិនបាន")
                 chosen = "Google Translate TTS (km)"
             return i, raw, chosen
+        if progress_callback:
+            progress_callback(68, "កំពុងបង្កើតសំឡេងនិយាយខ្មែរ")
         with ThreadPoolExecutor(max_workers=3) as pool:
             voice_files = list(pool.map(make_voice_clip, enumerate(translated)))
+        if progress_callback:
+            progress_callback(84, "សំឡេងខ្មែររួចរាល់ កំពុងបញ្ចូលក្នុងវីដេអូ")
         if any(item[2] == "Google Translate TTS (km)" for item in voice_files):
             used_voice = "Google Translate TTS (km)"
         else:
@@ -436,6 +448,8 @@ def process_video(payload: ProcessRequest):
                      "-map", "0:v:0", "-map", "1:a:0",
                      "-c:v", "libx264", "-preset", "ultrafast", "-threads", "1", "-crf", "27",
                      "-c:a", "aac", "-b:a", "128k", "-shortest", "-movflags", "+faststart", str(output)])
+        if progress_callback:
+            progress_callback(97, "កំពុងបញ្ចប់ និងរក្សាទុក MP4")
         return {"success": True, "filename": output_name, "url": "/outputs/" + output_name,
                 "segments": len(segments), "detected_language": language, "voice": used_voice,
                 "message": "វីដេអូបកប្រែរួចរាល់"}
@@ -446,10 +460,14 @@ JOBS = {}
 PROCESS_LOCK = threading.Lock()
 
 def _run_job(job_id, payload):
-    JOBS[job_id] = {"status": "processing", "progress": 5, "message": "ចាប់ផ្ដើមដំណើរការ"}
+    JOBS[job_id] = {"status": "queued", "progress": 0, "message": "កំពុងរង់ចាំ Server"}
+    def update_progress(value, message):
+        JOBS[job_id] = {"status": "processing", "progress": max(1, min(99, int(value))),
+                        "message": message}
     try:
         with PROCESS_LOCK:
-            result = process_video(payload)
+            update_progress(3, "ចាប់ផ្ដើមដំណើរការវីដេអូ")
+            result = process_video(payload, progress_callback=update_progress)
         JOBS[job_id] = {"status": "completed", "progress": 100, "message": "រួចរាល់", "result": result}
     except Exception as exc:
         JOBS[job_id] = {"status": "failed", "progress": 0, "message": str(exc)}
