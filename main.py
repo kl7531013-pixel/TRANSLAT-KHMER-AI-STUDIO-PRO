@@ -85,7 +85,64 @@ def gemini_translate(text, source="auto"):
     raise RuntimeError("Gemini keys/models failed: " + last)
 
 def gemini_translate_many(texts, source="auto"):
-    return [gemini_translate(t, source) for t in texts]
+    """Translate indexed batches to Khmer in fewer Gemini round trips."""
+    from concurrent.futures import ThreadPoolExecutor
+    if not texts:
+        return []
+    results = []
+    batch_size = 15
+    keys = gemini_keys()
+    if not keys:
+        raise RuntimeError("មិនទាន់កំណត់ GEMINI_API_KEY នៅ Render Environment ទេ")
+    configured_model = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
+    models = list(dict.fromkeys([configured_model]))
+    for start in range(0, len(texts), batch_size):
+        batch = texts[start:start + batch_size]
+        numbered = [{"id": i, "text": str(value)} for i, value in enumerate(batch)]
+        prompt = (
+            "Translate every dialogue item into natural conversational Khmer. "
+            "Preserve meaning, names, tone and order. Do not merge or omit items. "
+            "Return ONLY valid JSON in this exact shape: "
+            '{"translations":[{"id":0,"text":"Khmer translation"}]}. '
+            "Use every input id exactly once. Source language: " + source +
+            "\\nINPUT JSON:\\n" + json.dumps(numbered, ensure_ascii=False)
+        )
+        translated_batch = None
+        last_error = "Gemini batch translation failed"
+        for model in models:
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+            for key in keys:
+                try:
+                    response = requests.post(
+                        url, headers={"x-goog-api-key": key},
+                        json={"contents": [{"parts": [{"text": prompt}]}],
+                              "generationConfig": {"temperature": 0.2, "responseMimeType": "application/json"}},
+                        timeout=90
+                    )
+                    if response.status_code in (401, 403, 429, 500, 502, 503, 504):
+                        last_error = "Gemini HTTP " + str(response.status_code)
+                        continue
+                    response.raise_for_status()
+                    candidates = response.json().get("candidates", [])
+                    raw = "".join(p.get("text", "") for p in candidates[0].get("content", {}).get("parts", [])) if candidates else ""
+                    data = json.loads(raw.strip())
+                    rows = data.get("translations", [])
+                    mapped = {int(row["id"]): str(row["text"]).strip() for row in rows
+                              if isinstance(row, dict) and "id" in row and row.get("text")}
+                    if len(mapped) == len(batch) and all(i in mapped for i in range(len(batch))):
+                        translated_batch = [mapped[i] for i in range(len(batch))]
+                        break
+                    last_error = "Gemini returned incomplete batch"
+                except Exception as exc:
+                    last_error = str(exc)
+            if translated_batch is not None:
+                break
+        if translated_batch is None:
+            # Safe fallback: limited parallel single-item requests, preserving order.
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                translated_batch = list(pool.map(lambda item: gemini_translate(item, source), batch))
+        results.extend(translated_batch)
+    return results
 
 @app.get("/api/status")
 async def api_status():
@@ -297,25 +354,36 @@ def process_video(payload: ProcessRequest):
             run_cmd(["ffmpeg", "-y", "-f", "lavfi", "-i", "anullsrc=r=24000:cl=mono",
                      "-t", str(segments[0]["start"]), "-c:a", "libmp3lame", "-b:a", "48k", str(silence)])
             playlist.append(silence)
-        for i, text in enumerate(translated):
+        # Generate short Khmer voice clips concurrently (bounded to 3 workers for 512MB RAM).
+        from concurrent.futures import ThreadPoolExecutor
+        unique_voices = list(dict.fromkeys(voices))
+        def make_voice_clip(item):
+            i, text = item
             raw = work / ("raw_" + str(i) + ".mp3")
             clean = " ".join(text.split())
-            made = False
-            for voice in list(dict.fromkeys(voices)):
+            chosen = None
+            for voice in unique_voices:
                 try:
                     asyncio.run(edge_tts.Communicate(clean, voice, rate="+0%", volume="+0%").save(str(raw)))
                     if raw.exists() and raw.stat().st_size > 512:
-                        used_voice = voice
-                        made = True
+                        chosen = voice
                         break
                 except Exception:
-                    pass
-            if not made:
+                    raw.unlink(missing_ok=True)
+            if chosen is None:
                 from gtts import gTTS
                 asyncio.run(asyncio.to_thread(gTTS(text=clean, lang="km").save, str(raw)))
                 if not raw.exists() or raw.stat().st_size < 256:
                     raise RuntimeError("បង្កើតសំឡេងខ្មែរមិនបាន")
-                used_voice = "Google Translate TTS (km)"
+                chosen = "Google Translate TTS (km)"
+            return i, raw, chosen
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            voice_files = list(pool.map(make_voice_clip, enumerate(translated)))
+        if any(item[2] == "Google Translate TTS (km)" for item in voice_files):
+            used_voice = "Google Translate TTS (km)"
+        else:
+            used_voice = voice_files[0][2] if voice_files else voice_name
+        for i, raw, _voice in voice_files:
             next_start = segments[i + 1]["start"] if i + 1 < len(segments) else duration
             slot = max(0.25, next_start - segments[i]["start"])
             raw_duration = media_duration(raw)
