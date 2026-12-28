@@ -251,6 +251,7 @@ class ProcessRequest(BaseModel):
     blur_y: float | None = None
     blur_w: float | None = None
     blur_h: float | None = None
+    remove_original_text: bool = False
 
 def run_cmd(args):
     # Keep every FFmpeg subprocess within the Render Free memory budget.
@@ -327,6 +328,70 @@ def media_duration(path: Path) -> float:
     return float(value)
 
 
+def remove_original_text_video(source: Path, destination: Path, progress_callback=None) -> int:
+    """Detect visible Khmer/English text with Tesseract and inpaint its regions."""
+    import cv2
+    import pytesseract
+    if not shutil.which("tesseract"):
+        raise RuntimeError("មិនមាន Tesseract OCR នៅ Server")
+    capture = cv2.VideoCapture(str(source))
+    if not capture.isOpened():
+        raise RuntimeError("មិនអាចបើកវីដេអូសម្រាប់ OCR បាន")
+    fps = capture.get(cv2.CAP_PROP_FPS) or 25.0
+    width = int(capture.get(cv2.CAP_PROP_FRAME_WIDTH))
+    height = int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    total = int(capture.get(cv2.CAP_PROP_FRAME_COUNT)) or 1
+    if width <= 0 or height <= 0:
+        capture.release()
+        raise RuntimeError("ទំហំវីដេអូមិនត្រឹមត្រូវ")
+    writer = cv2.VideoWriter(str(destination), cv2.VideoWriter_fourcc(*"mp4v"), fps, (width, height))
+    if not writer.isOpened():
+        capture.release()
+        raise RuntimeError("មិនអាចបង្កើតវីដេអូសម្រាប់ Inpainting បាន")
+    sample_every = max(1, int(fps * 0.5))
+    boxes, frame_index, detected_regions = [], 0, 0
+    try:
+        while True:
+            ok, frame = capture.read()
+            if not ok:
+                break
+            if frame_index % sample_every == 0:
+                data = pytesseract.image_to_data(frame, lang="khm+eng", config="--psm 11",
+                                                  output_type=pytesseract.Output.DICT)
+                boxes = []
+                for i, raw_text in enumerate(data.get("text", [])):
+                    if not str(raw_text).strip():
+                        continue
+                    try:
+                        confidence = float(data["conf"][i])
+                    except (TypeError, ValueError, KeyError):
+                        confidence = -1
+                    if confidence < 45:
+                        continue
+                    x, y = int(data["left"][i]), int(data["top"][i])
+                    w, h = int(data["width"][i]), int(data["height"][i])
+                    if w < 8 or h < 8:
+                        continue
+                    pad = max(3, int(h * 0.22))
+                    boxes.append((max(0,x-pad), max(0,y-pad), min(width-1,x+w+pad), min(height-1,y+h+pad)))
+                detected_regions += len(boxes)
+            if boxes:
+                mask = cv2.UMat(height, width, cv2.CV_8UC1).get()
+                for x1,y1,x2,y2 in boxes:
+                    cv2.rectangle(mask, (x1,y1), (x2,y2), 255, -1)
+                frame = cv2.inpaint(frame, mask, 3, cv2.INPAINT_TELEA)
+            writer.write(frame)
+            frame_index += 1
+            if progress_callback and frame_index % max(1, int(fps*5)) == 0:
+                progress_callback(min(8, int(8*frame_index/total)), "កំពុងស្គេនអក្សរដើម និងលុបដោយ OCR/Inpainting")
+    finally:
+        capture.release()
+        writer.release()
+    if detected_regions == 0:
+        destination.unlink(missing_ok=True)
+    return detected_regions
+
+
 def process_video(payload: ProcessRequest, progress_callback=None):
     if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
         raise RuntimeError("FFmpeg/FFprobe មិនទាន់ដំឡើងនៅ Server")
@@ -339,7 +404,18 @@ def process_video(payload: ProcessRequest, progress_callback=None):
     import edge_tts
     with tempfile.TemporaryDirectory(dir=str(DATA_DIR)) as td:
         work = Path(td)
-        duration = media_duration(src)
+        working_src = src
+        ocr_regions = 0
+        if payload.remove_original_text:
+            if progress_callback:
+                progress_callback(2, "កំពុងចាប់ផ្ដើម OCR និង Inpainting")
+            cleaned_video = work / "ocr_cleaned.mp4"
+            ocr_regions = remove_original_text_video(src, cleaned_video, progress_callback)
+            if ocr_regions:
+                working_src = cleaned_video
+            elif progress_callback:
+                progress_callback(8, "មិនរកឃើញអក្សរដើមដែលអាចស្គេនបាន — បន្តដោយវីដេអូដើម")
+        duration = media_duration(working_src)
         # Shorter audio chunks reduce peak RAM while encoding audio as base64 for Gemini.
         chunk_seconds = max(60, min(180, int(payload.segment_minutes) * 60))
         segments = []
@@ -350,7 +426,7 @@ def process_video(payload: ProcessRequest, progress_callback=None):
             if length <= 0:
                 break
             audio = work / ("audio_" + str(offset) + ".mp3")
-            run_cmd(["ffmpeg", "-y", "-ss", str(offset), "-i", str(src), "-t", str(length),
+            run_cmd(["ffmpeg", "-y", "-ss", str(offset), "-i", str(working_src), "-t", str(length),
                      "-vn", "-ac", "1", "-ar", "16000", "-b:a", "48k", str(audio)])
             if audio.exists() and audio.stat().st_size > 256:
                 found, detected = gemini_transcribe_audio(audio, payload.source_language)
@@ -479,18 +555,18 @@ def process_video(payload: ProcessRequest, progress_callback=None):
         # Khmer dub instead of discarding the source audio completely.
         audio_probe = subprocess.run(
             ["ffprobe", "-v", "error", "-select_streams", "a:0",
-             "-show_entries", "stream=index", "-of", "csv=p=0", str(src)],
+             "-show_entries", "stream=index", "-of", "csv=p=0", str(working_src)],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
         )
         if audio_probe.returncode == 0 and audio_probe.stdout.strip():
-            run_cmd(["ffmpeg", "-y", "-filter_threads", "1", "-filter_complex_threads", "1", "-i", str(src), "-i", str(dubbed),
+            run_cmd(["ffmpeg", "-y", "-filter_threads", "1", "-filter_complex_threads", "1", "-i", str(working_src), "-i", str(dubbed),
                      "-filter_complex", video_graph + ";[0:a:0]volume=0.18[original];[1:a:0]volume=1.0[dub];"
                                         "[original][dub]amix=inputs=2:duration=first:dropout_transition=2[aout]",
                      "-map", "[vout]", "-map", "[aout]",
                      "-c:v", "libx264", "-preset", "ultrafast", "-threads", "1", "-crf", "27",
                      "-c:a", "aac", "-b:a", "128k", "-shortest", "-movflags", "+faststart", str(output)])
         else:
-            run_cmd(["ffmpeg", "-y", "-filter_threads", "1", "-filter_complex_threads", "1", "-i", str(src), "-i", str(dubbed),
+            run_cmd(["ffmpeg", "-y", "-filter_threads", "1", "-filter_complex_threads", "1", "-i", str(working_src), "-i", str(dubbed),
                      "-filter_complex", video_graph,
                      "-map", "[vout]", "-map", "1:a:0",
                      "-c:v", "libx264", "-preset", "ultrafast", "-threads", "1", "-crf", "27",
@@ -503,7 +579,7 @@ def process_video(payload: ProcessRequest, progress_callback=None):
             output_url = external_storage.create_signed_url("outputs/" + output_name, 7 * 24 * 3600) or output_url
         return {"success": True, "filename": output_name, "url": output_url,
                 "storage": "supabase" if external_storage.configured() else "local",
-                "segments": len(segments), "detected_language": language, "voice": used_voice,
+                "segments": len(segments), "detected_language": language, "voice": used_voice, "ocr_regions_removed": ocr_regions,
                 "message": "វីដេអូបកប្រែរួចរាល់"}
 
 # Job state is mirrored to small JSON files so status polling works across
