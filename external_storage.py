@@ -89,7 +89,13 @@ def upload_object(local_path, object_path, content_type="application/octet-strea
     headers["x-upsert"] = "true"
     with Path(local_path).open("rb") as source:
         response = requests.post(url, headers=headers, data=source, timeout=(20, 900))
-    response.raise_for_status()
+    if not response.ok:
+        # Include Supabase's response body in Render logs without exposing keys.
+        detail = (response.text or "").strip()[:2000]
+        raise requests.HTTPError(
+            f"Supabase Storage upload failed ({response.status_code}): {detail}",
+            response=response,
+        )
     return True
 
 
