@@ -279,7 +279,7 @@ def srt_time(seconds):
     s, ms = divmod(ms, 1000)
     return f"{h:02}:{m:02}:{s:02},{ms:03}"
 
-def gemini_transcribe_audio(audio_path: Path, source="auto"):
+def gemini_transcribe_audio(audio_path: Path, source="auto", visual_context=""):
     audio_data = base64.b64encode(audio_path.read_bytes()).decode("ascii")
     prompt = (
         "Transcribe every spoken line and return ONLY JSON: "
@@ -287,12 +287,18 @@ def gemini_transcribe_audio(audio_path: Path, source="auto"):
         "Timestamps are seconds relative to this audio clip. Keep each utterance separate. "
         "Assign stable speaker IDs (SPEAKER_1, SPEAKER_2...) by voice identity across this clip; "
         "do not create a new speaker for the same voice. Note emotion briefly. "
-        "Do not summarize or translate. Source language: " + source
+        "For each speaker, add a concise role field only when supported by the visual context; "
+        "otherwise use 'unknown'. Add a short voice_description based on the audio only. "
+        "Do not infer a person's identity, gender, or relationship from appearance. "
+        "Do not summarize or translate. Source language: " + source +
+        "\\nVIDEO SCENE AND CHARACTER CONTEXT (use cautiously; never invent): " +
+        (visual_context or "Not available")
     )
-    # Use Google's speech-focused transcription model first for lower latency on short clips.
-    # Fall back to the general multimodal Flash model if this model is unavailable.
-    models = list(dict.fromkeys([os.getenv("GEMINI_TRANSCRIBE_MODEL", "gemini-3.8-flash").strip(),
-                                 "gemini-3.8-flash"]))
+    # Prefer the configured audio-capable Gemini model, then try a distinct fallback.
+    models = list(dict.fromkeys([
+        os.getenv("GEMINI_TRANSCRIBE_MODEL", "gemini-2.5-flash").strip(),
+        "gemini-2.5-flash-lite"
+    ]))
     last = "Gemini transcription failed"
     for model in models:
         url = "https://generativelanguage.googleapis.com/v1beta/models/" + model + ":generateContent"
@@ -322,6 +328,8 @@ def gemini_transcribe_audio(audio_path: Path, source="auto"):
                     if text:
                         result.append({"start": start, "end": end, "text": text,
                                        "speaker": str(row.get("speaker", "SPEAKER_1")),
+                                       "speaker_role": str(row.get("role", "unknown")),
+                                       "voice_description": str(row.get("voice_description", "")),
                                        "emotion": str(row.get("emotion", "neutral"))})
                 return result, data.get("language", source)
             except Exception as exc:
@@ -490,7 +498,7 @@ def process_video(payload: ProcessRequest, progress_callback=None):
             run_cmd(["ffmpeg", "-y", "-ss", str(offset), "-i", str(working_src), "-t", str(length),
                      "-vn", "-ac", "1", "-ar", "16000", "-b:a", "48k", str(audio)])
             if audio.exists() and audio.stat().st_size > 256:
-                found, detected = gemini_transcribe_audio(audio, payload.source_language)
+                found, detected = gemini_transcribe_audio(audio, payload.source_language, visual_context)
                 if language == "auto" and detected:
                     language = detected
                 for row in found:
@@ -642,6 +650,21 @@ def process_video(payload: ProcessRequest, progress_callback=None):
                 "storage": "supabase" if external_storage.configured() else "local",
                 "segments": len(segments), "detected_language": language, "voice": used_voice,
                 "speakers": sorted(set(x.get("speaker", "SPEAKER_1") for x in segments)),
+                "speaker_details": [
+                    {"id": speaker,
+                     "role": next((x.get("speaker_role", "unknown") for x in segments
+                                   if x.get("speaker") == speaker and x.get("speaker_role", "unknown") != "unknown"), "unknown"),
+                     "voice_description": next((x.get("voice_description", "") for x in segments
+                                                if x.get("speaker") == speaker and x.get("voice_description")), "")}
+                    for speaker in sorted(set(x.get("speaker", "SPEAKER_1") for x in segments))
+                ],
+                "transcript_segments": [
+                    {"start": round(x["start"], 2), "end": round(x["end"], 2),
+                     "speaker": x.get("speaker", "SPEAKER_1"), "role": x.get("speaker_role", "unknown"),
+                     "emotion": x.get("emotion", "neutral"), "source_text": x["text"],
+                     "khmer_text": translated[i]}
+                    for i, x in enumerate(segments)
+                ],
                 "scene_analysis": bool(visual_context), "ocr_regions_removed": ocr_regions,
                 "message": "វីដេអូបកប្រែរួចរាល់"}
 
