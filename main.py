@@ -18,12 +18,13 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 BASE_DIR = Path(__file__).resolve().parent
-UPLOAD_DIR = BASE_DIR / "uploads"
-OUTPUT_DIR = BASE_DIR / "outputs"
-JOB_DIR = BASE_DIR / "jobs"
-UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
-OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-JOB_DIR.mkdir(parents=True, exist_ok=True)
+# Render persistent disk is mounted at /var/data. Locally, use ./data.
+DATA_DIR = Path(os.getenv("DATA_DIR", str(BASE_DIR / "data"))).resolve()
+UPLOAD_DIR = DATA_DIR / "uploads"
+OUTPUT_DIR = DATA_DIR / "outputs"
+JOB_DIR = DATA_DIR / "jobs"
+for folder in (DATA_DIR, UPLOAD_DIR, OUTPUT_DIR, JOB_DIR):
+    folder.mkdir(parents=True, exist_ok=True)
 MAX_FILE_SIZE = int(os.getenv("MAX_UPLOAD_MB", "500")) * 1024 * 1024
 CHUNK_SIZE = 1024 * 1024
 ALLOWED_EXTENSIONS = {".mp4", ".mov", ".mkv", ".webm"}
@@ -312,7 +313,7 @@ def process_video(payload: ProcessRequest, progress_callback=None):
     if not gemini_keys():
         raise RuntimeError("សូមកំណត់ GEMINI_API_KEY នៅ Render Environment")
     import edge_tts
-    with tempfile.TemporaryDirectory(dir=str(BASE_DIR)) as td:
+    with tempfile.TemporaryDirectory(dir=str(DATA_DIR)) as td:
         work = Path(td)
         duration = media_duration(src)
         chunk_seconds = max(60, min(600, int(payload.segment_minutes) * 60))
@@ -492,22 +493,27 @@ def _load_job(job_id):
     return None
 
 def _run_job(job_id, payload):
-    _save_job(job_id, {"status": "queued", "progress": 0, "message": "កំពុងរង់ចាំ Server"})
+    payload_data = payload.dict()
+    _save_job(job_id, {"status": "queued", "progress": 0, "message": "កំពុងរង់ចាំ Server",
+                       "payload": payload_data})
     def update_progress(value, message):
         _save_job(job_id, {"status": "processing", "progress": max(1, min(99, int(value))),
-                           "message": message})
+                           "message": message, "payload": payload_data})
     try:
         with PROCESS_LOCK:
             update_progress(3, "ចាប់ផ្ដើមដំណើរការវីដេអូ")
             result = process_video(payload, progress_callback=update_progress)
-        _save_job(job_id, {"status": "completed", "progress": 100, "message": "រួចរាល់", "result": result})
+        _save_job(job_id, {"status": "completed", "progress": 100, "message": "រួចរាល់",
+                           "result": result, "payload": payload_data})
     except Exception as exc:
-        _save_job(job_id, {"status": "failed", "progress": 0, "message": str(exc)})
+        _save_job(job_id, {"status": "failed", "progress": 0, "message": str(exc),
+                           "payload": payload_data})
 
 @app.post("/api/process")
 def process_endpoint(payload: ProcessRequest):
     job_id = uuid.uuid4().hex
-    _save_job(job_id, {"status": "queued", "progress": 0, "message": "បានដាក់ក្នុងជួរ"})
+    _save_job(job_id, {"status": "queued", "progress": 0, "message": "បានដាក់ក្នុងជួរ",
+                       "payload": payload.dict()})
     thread = threading.Thread(target=_run_job, args=(job_id, payload), daemon=True)
     thread.start()
     return {"success": True, "job_id": job_id, "status": "queued"}
@@ -520,6 +526,25 @@ async def get_job(job_id: str):
     # Return the last persisted state. Do not assume this web worker owns the
     # background task: Render may route polling to another worker/instance.
     return {"success": True, "job_id": job_id, **job}
+
+@app.on_event("startup")
+async def resume_interrupted_jobs():
+    # Persistent disk keeps uploads and job metadata across deploys/restarts.
+    # Re-queue any job that was active when the previous process stopped.
+    for state_file in JOB_DIR.glob("*.json"):
+        try:
+            job_id = state_file.stem
+            saved = json.loads(state_file.read_text(encoding="utf-8"))
+            if saved.get("status") not in ("queued", "processing"):
+                continue
+            payload_data = saved.get("payload")
+            if not isinstance(payload_data, dict):
+                continue
+            payload = ProcessRequest(**payload_data)
+            thread = threading.Thread(target=_run_job, args=(job_id, payload), daemon=True)
+            thread.start()
+        except Exception:
+            continue
 
 @app.get("/manifest.json", include_in_schema=False)
 async def manifest():
