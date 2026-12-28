@@ -422,15 +422,33 @@ def process_video(payload: ProcessRequest, progress_callback=None):
         # silently falls back to tofu/square glyphs on some Linux containers.
         khmer_fonts = "/usr/share/fonts/truetype/noto"
         subtitle_style = "FontName=Noto Sans Khmer,FontSize=24,Outline=2,Shadow=1,Alignment=2,MarginV=82,WrapStyle=2"
-        vf = ["scale=720:1280:force_original_aspect_ratio=increase", "crop=720:1280",
-              "subtitles='" + srt_path + "':charenc=UTF-8:fontsdir=" + khmer_fonts +
-              ":force_style='" + subtitle_style + "'"]
+        # Apply the user-positioned blur box to the exported video, not only the browser preview.
+        # Coordinates are normalized (0..1) against the same 9:16 cover-cropped frame.
+        video_chain = "scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280"
+        blur_values = (payload.blur_x, payload.blur_y, payload.blur_w, payload.blur_h)
+        if all(value is not None for value in blur_values):
+            bx, by, bw, bh = [max(0.0, min(1.0, float(value))) for value in blur_values]
+            x = max(0, min(718, int(bx * 720))) // 2 * 2
+            y = max(0, min(1278, int(by * 1280))) // 2 * 2
+            w = max(2, min(720 - x, int(bw * 720))) // 2 * 2
+            h = max(2, min(1280 - y, int(bh * 1280))) // 2 * 2
+            if w >= 4 and h >= 4:
+                video_chain += (
+                    ",split=2[base][blur_src];"
+                    f"[blur_src]crop={w}:{h}:{x}:{y},boxblur=18:2[blurred];"
+                    f"[base][blurred]overlay={x}:{y}"
+                )
+        video_chain += (
+            ",subtitles='" + srt_path + "':charenc=UTF-8:fontsdir=" + khmer_fonts +
+            ":force_style='" + subtitle_style + "'"
+        )
         if payload.title.strip():
             title = payload.title.replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'").replace("%", "\\%")
-            vf.append("drawtext=text='" + title + "':fontfile=/usr/share/fonts/truetype/noto/NotoSansKhmer-Regular.ttf:fontcolor=white:fontsize=30:borderw=3:x=(w-text_w)/2:y=h*0.05")
+            video_chain += ",drawtext=text='" + title + "':fontfile=/usr/share/fonts/truetype/noto/NotoSansKhmer-Regular.ttf:fontcolor=white:fontsize=30:borderw=3:x=(w-text_w)/2:y=h*0.05"
         if payload.ticker.strip():
             ticker = payload.ticker.replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'").replace("%", "\\%")
-            vf.append("drawtext=text='" + ticker + "':fontfile=/usr/share/fonts/truetype/noto/NotoSansKhmer-Regular.ttf:fontcolor=white:fontsize=22:borderw=2:x=w-mod(t*100\\,w+text_w):y=h*0.90")
+            video_chain += ",drawtext=text='" + ticker + "':fontfile=/usr/share/fonts/truetype/noto/NotoSansKhmer-Regular.ttf:fontcolor=white:fontsize=22:borderw=2:x=w-mod(t*100\\,w+text_w):y=h*0.90"
+        video_graph = "[0:v]" + video_chain + "[vout]"
         # Keep a quiet amount of the original track (music/ambience) under the
         # Khmer dub instead of discarding the source audio completely.
         audio_probe = subprocess.run(
@@ -440,15 +458,15 @@ def process_video(payload: ProcessRequest, progress_callback=None):
         )
         if audio_probe.returncode == 0 and audio_probe.stdout.strip():
             run_cmd(["ffmpeg", "-y", "-i", str(src), "-i", str(dubbed),
-                     "-vf", ",".join(vf),
-                     "-filter_complex", "[0:a:0]volume=0.18[original];[1:a:0]volume=1.0[dub];"
+                     "-filter_complex", video_graph + ";[0:a:0]volume=0.18[original];[1:a:0]volume=1.0[dub];"
                                         "[original][dub]amix=inputs=2:duration=first:dropout_transition=2[aout]",
-                     "-map", "0:v:0", "-map", "[aout]",
+                     "-map", "[vout]", "-map", "[aout]",
                      "-c:v", "libx264", "-preset", "ultrafast", "-threads", "1", "-crf", "27",
                      "-c:a", "aac", "-b:a", "128k", "-shortest", "-movflags", "+faststart", str(output)])
         else:
-            run_cmd(["ffmpeg", "-y", "-i", str(src), "-i", str(dubbed), "-vf", ",".join(vf),
-                     "-map", "0:v:0", "-map", "1:a:0",
+            run_cmd(["ffmpeg", "-y", "-i", str(src), "-i", str(dubbed),
+                     "-filter_complex", video_graph,
+                     "-map", "[vout]", "-map", "1:a:0",
                      "-c:v", "libx264", "-preset", "ultrafast", "-threads", "1", "-crf", "27",
                      "-c:a", "aac", "-b:a", "128k", "-shortest", "-movflags", "+faststart", str(output)])
         if progress_callback:
