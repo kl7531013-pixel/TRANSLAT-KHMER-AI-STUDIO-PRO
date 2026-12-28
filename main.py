@@ -517,12 +517,8 @@ async def get_job(job_id: str):
     job = _load_job(job_id)
     if not job:
         raise HTTPException(404, "មិនមានព័ត៌មាន Job នេះទេ។ សូមចាប់ផ្ដើមបង្កើតវីដេអូម្តងទៀត")
-    if job.get("status") in ("queued", "processing"):
-        # A persisted active state with no live worker means the host restarted.
-        if job_id not in JOBS:
-            job = {"status": "failed", "progress": 0,
-                   "message": "Server បាន Restart ខណៈការងារកំពុងដំណើរការ។ សូមចាប់ផ្ដើមបង្កើតវីដេអូម្តងទៀត"}
-            _save_job(job_id, job)
+    # Return the last persisted state. Do not assume this web worker owns the
+    # background task: Render may route polling to another worker/instance.
     return {"success": True, "job_id": job_id, **job}
 
 @app.get("/manifest.json", include_in_schema=False)
