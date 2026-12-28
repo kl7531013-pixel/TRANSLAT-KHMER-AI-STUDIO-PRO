@@ -335,18 +335,39 @@ def process_video(payload: ProcessRequest):
         output_name = "khmer_" + uuid.uuid4().hex + ".mp4"
         output = OUTPUT_DIR / output_name
         srt_path = str(srt).replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
+        # Force libass to load the installed Khmer font explicitly. A missing font
+        # silently falls back to tofu/square glyphs on some Linux containers.
+        khmer_fonts = "/usr/share/fonts/truetype/noto"
+        subtitle_style = "FontName=Noto Sans Khmer,FontSize=24,Outline=2,Shadow=1,Alignment=2,MarginV=82,WrapStyle=2"
         vf = ["scale=720:1280:force_original_aspect_ratio=increase", "crop=720:1280",
-              "subtitles='" + srt_path + "':charenc=UTF-8:force_style='FontName=Noto Sans Khmer,FontSize=22,Outline=2,Shadow=1,Alignment=2,MarginV=55'"]
+              "subtitles='" + srt_path + "':charenc=UTF-8:fontsdir=" + khmer_fonts +
+              ":force_style='" + subtitle_style + "'"]
         if payload.title.strip():
             title = payload.title.replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'").replace("%", "\\%")
             vf.append("drawtext=text='" + title + "':fontfile=/usr/share/fonts/truetype/noto/NotoSansKhmer-Regular.ttf:fontcolor=white:fontsize=30:borderw=3:x=(w-text_w)/2:y=h*0.05")
         if payload.ticker.strip():
             ticker = payload.ticker.replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'").replace("%", "\\%")
             vf.append("drawtext=text='" + ticker + "':fontfile=/usr/share/fonts/truetype/noto/NotoSansKhmer-Regular.ttf:fontcolor=white:fontsize=22:borderw=2:x=w-mod(t*100\\,w+text_w):y=h*0.90")
-        run_cmd(["ffmpeg", "-y", "-i", str(src), "-i", str(dubbed), "-vf", ",".join(vf),
-                 "-map", "0:v:0", "-map", "1:a:0", "-c:v", "libx264", "-preset", "ultrafast",
-                 "-threads", "1", "-crf", "27", "-c:a", "aac", "-b:a", "96k",
-                 "-shortest", "-movflags", "+faststart", str(output)])
+        # Keep a quiet amount of the original track (music/ambience) under the
+        # Khmer dub instead of discarding the source audio completely.
+        audio_probe = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "a:0",
+             "-show_entries", "stream=index", "-of", "csv=p=0", str(src)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+        )
+        if audio_probe.returncode == 0 and audio_probe.stdout.strip():
+            run_cmd(["ffmpeg", "-y", "-i", str(src), "-i", str(dubbed),
+                     "-vf", ",".join(vf),
+                     "-filter_complex", "[0:a:0]volume=0.18[original];[1:a:0]volume=1.0[dub];"
+                                        "[original][dub]amix=inputs=2:duration=first:dropout_transition=2[aout]",
+                     "-map", "0:v:0", "-map", "[aout]",
+                     "-c:v", "libx264", "-preset", "ultrafast", "-threads", "1", "-crf", "27",
+                     "-c:a", "aac", "-b:a", "128k", "-shortest", "-movflags", "+faststart", str(output)])
+        else:
+            run_cmd(["ffmpeg", "-y", "-i", str(src), "-i", str(dubbed), "-vf", ",".join(vf),
+                     "-map", "0:v:0", "-map", "1:a:0",
+                     "-c:v", "libx264", "-preset", "ultrafast", "-threads", "1", "-crf", "27",
+                     "-c:a", "aac", "-b:a", "128k", "-shortest", "-movflags", "+faststart", str(output)])
         return {"success": True, "filename": output_name, "url": "/outputs/" + output_name,
                 "segments": len(segments), "detected_language": language, "voice": used_voice,
                 "message": "វីដេអូបកប្រែរួចរាល់"}
