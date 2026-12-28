@@ -288,8 +288,10 @@ def gemini_transcribe_audio(audio_path: Path, source="auto"):
         "do not create a new speaker for the same voice. Note emotion briefly. "
         "Do not summarize or translate. Source language: " + source
     )
-    models = list(dict.fromkeys([os.getenv("GEMINI_TRANSCRIBE_MODEL", "gemini-3.8-flash").strip(),
-                                 "gemini-3.5-flash-lite"]))
+    # Use Google's speech-focused transcription model first for lower latency on short clips.
+    # Fall back to the general multimodal Flash model if this model is unavailable.
+    models = list(dict.fromkeys([os.getenv("GEMINI_TRANSCRIBE_MODEL", "gemini-3.5-transcribe").strip(),
+                                 "gemini-3.8-flash"]))
     last = "Gemini transcription failed"
     for model in models:
         url = "https://generativelanguage.googleapis.com/v1beta/models/" + model + ":generateContent"
