@@ -98,7 +98,8 @@ def gemini_translate_many(texts, source="auto", visual_context=""):
     keys = gemini_keys()
     if not keys:
         raise RuntimeError("មិនទាន់កំណត់ GEMINI_API_KEY នៅ Render Environment ទេ")
-    batch_size = 15
+    # Larger batches reduce Gemini API round trips while preserving bounded payload size.
+    batch_size = 20
     batches = [texts[i:i + batch_size] for i in range(0, len(texts), batch_size)]
     models = list(dict.fromkeys([os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip(),
                                  "gemini-3.5-flash-lite"]))
@@ -111,7 +112,7 @@ def gemini_translate_many(texts, source="auto", visual_context=""):
             'Return ONLY valid JSON: {"translations":[{"id":0,"text":"Khmer translation"}]}. '
             "Use every input id exactly once. Source language: " + source +
             "\\nVIDEO SCENE / CHARACTER CONTEXT (use only when relevant; never invent facts): " +
-            (visual_context or "Not available") +
+            ((visual_context or "Not available")[:1200]) +
             "\\nINPUT JSON:\\n" + json.dumps(numbered, ensure_ascii=False)
         )
         last_error = "Gemini batch translation failed"
@@ -139,13 +140,12 @@ def gemini_translate_many(texts, source="auto", visual_context=""):
                     last_error = "Gemini returned incomplete batch"
                 except Exception as exc:
                     last_error = str(exc)
-        # Fallback for a failed batch, preserving all segment positions.
-        with ThreadPoolExecutor(max_workers=3) as pool:
-            translated = list(pool.map(lambda value: gemini_translate(value, source), batch))
+        # Fallback sequentially to protect the 512 MB Render instance.
+        translated = [gemini_translate(value, source) for value in batch]
         return batch_index, translated
-    # Small bounded concurrency improves throughput without flooding Gemini quota.
+    # Two network-bound batch requests overlap with bounded memory usage.
     results = [None] * len(batches)
-    with ThreadPoolExecutor(max_workers=1) as pool:
+    with ThreadPoolExecutor(max_workers=2) as pool:
         for batch_index, translated in pool.map(translate_batch, enumerate(batches)):
             results[batch_index] = translated
     return [value for batch in results for value in batch]
