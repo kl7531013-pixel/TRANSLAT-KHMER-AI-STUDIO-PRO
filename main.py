@@ -60,9 +60,13 @@ def gemini_translate(text, source="auto"):
     configured_model = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
     # Prefer the current low-cost/free-tier model even if Render still has an old model set.
     models = list(dict.fromkeys(["gemini-3.5-flash-lite", configured_model]))
-    prompt = ("Translate this spoken dialogue into natural conversational Khmer. Preserve meaning, "
-              "names and tone. Return only Khmer translation, no explanation.\n"
-              f"Source language: {source}\nText: {text}")
+    prompt = ("Translate the COMPLETE spoken dialogue into fluent, natural Khmer as a native Cambodian speaker would say it. "
+              "Preserve every idea, detail, name, relationship, negation, number and emotional nuance from the source; never summarize, shorten, skip, or invent content. "
+              "Use natural spoken Khmer word order and everyday expressions, not stiff word-for-word translation. "
+              "Keep the speaker's tone and register (polite, casual, emotional, etc.). "
+              "Use correct Khmer spelling, particles and punctuation. "
+              "Return only the full Khmer translation, with no explanation or quotation marks.\\n"
+              f"Source language: {source}\\nSpoken dialogue: {text}")
     last = "Gemini request failed"
 
     for model in models:
@@ -108,8 +112,11 @@ def gemini_translate_many(texts, source="auto", visual_context=""):
         batch_index, batch = item
         numbered = [{"id": i, "text": str(value)} for i, value in enumerate(batch)]
         prompt = (
-            "Translate every dialogue item into natural conversational Khmer. "
-            "Preserve meaning, names, tone and order. Do not merge or omit items. "
+            "Translate every dialogue item COMPLETELY into fluent, natural spoken Khmer as a native Cambodian speaker would say it. "
+            "Preserve every meaning, detail, name, relationship, negation, number, emotion and the original order. Never summarize, shorten, omit, merge, or invent content. "
+            "Use natural Khmer word order and everyday expressions rather than literal word-for-word phrasing. "
+            "Keep the speaker's tone and register. Use correct Khmer spelling, grammar, particles and punctuation. "
+            "Each item must be a complete translation of its corresponding input, not a fragment. "
             'Return ONLY valid JSON: {"translations":[{"id":0,"text":"Khmer translation"}]}. '
             "Use every input id exactly once. Source language: " + source +
             "\\nVIDEO SCENE / CHARACTER CONTEXT (use only when relevant; never invent facts): " +
