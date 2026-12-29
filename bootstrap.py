@@ -136,7 +136,7 @@ async def restore_interrupted_jobs():
                 failed += 1
                 continue
             payload = main.ProcessRequest(**payload_data)
-            threading.Thread(target=main._run_job, args=(job_id, payload), daemon=True).start()
+            main.enqueue_job(job_id, payload)
             recovered += 1
         except Exception:
             log.exception("Could not recover interrupted job file %s", state_file.name)
