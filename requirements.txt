@@ -6,7 +6,6 @@ Pillow
 pydantic
 requests
 python-dotenv
-google-generativeai
 edge-tts
 gTTS
 pytesseract

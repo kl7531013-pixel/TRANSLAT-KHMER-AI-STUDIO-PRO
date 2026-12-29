@@ -492,9 +492,13 @@ def process_video(payload: ProcessRequest, progress_callback=None):
             elif progress_callback:
                 progress_callback(8, "មិនរកឃើញអក្សរដើមដែលអាចស្គេនបាន — បន្តដោយវីដេអូដើម")
         duration = media_duration(working_src)
-        if progress_callback:
-            progress_callback(9, "AI កំពុងវិភាគឈុតឆាក ទីតាំង និងតួអង្គក្នុងវីដេអូ")
-        visual_context = gemini_analyze_video_frames(working_src, duration, work, progress_callback)
+        # Vision analysis is optional: disabling it by default reduces extra
+        # Gemini requests, temporary JPEGs, and memory pressure on small instances.
+        visual_context = ""
+        if os.getenv("ENABLE_SCENE_ANALYSIS", "false").strip().lower() in ("1", "true", "yes", "on"):
+            if progress_callback:
+                progress_callback(9, "AI កំពុងវិភាគឈុតឆាក ទីតាំង និងតួអង្គក្នុងវីដេអូ")
+            visual_context = gemini_analyze_video_frames(working_src, duration, work, progress_callback)
         # Shorter audio chunks reduce peak RAM while encoding audio as base64 for Gemini.
         chunk_seconds = max(30, min(60, int(payload.segment_minutes) * 60))
         segments = []
@@ -647,13 +651,13 @@ def process_video(payload: ProcessRequest, progress_callback=None):
                      "-filter_complex", video_graph + ";[2:a:0]volume=0.18[original];[1:a:0]volume=1.0[dub];"
                                         "[original][dub]amix=inputs=2:duration=first:dropout_transition=2[aout]",
                      "-map", "[vout]", "-map", "[aout]",
-                     "-c:v", "libx264", "-preset", "ultrafast", "-threads", "1", "-crf", "27",
+                     "-c:v", "libx264", "-preset", "ultrafast", "-threads", "1", "-crf", "23",
                      "-c:a", "aac", "-b:a", "128k", "-shortest", "-movflags", "+faststart", str(output)])
         else:
             run_cmd(["ffmpeg", "-y", "-filter_threads", "1", "-filter_complex_threads", "1", "-i", str(working_src), "-i", str(dubbed),
                      "-filter_complex", video_graph,
                      "-map", "[vout]", "-map", "1:a:0",
-                     "-c:v", "libx264", "-preset", "ultrafast", "-threads", "1", "-crf", "27",
+                     "-c:v", "libx264", "-preset", "ultrafast", "-threads", "1", "-crf", "23",
                      "-c:a", "aac", "-b:a", "128k", "-shortest", "-movflags", "+faststart", str(output)])
         if progress_callback:
             progress_callback(97, "កំពុងបញ្ចប់ និងរក្សាទុក MP4")
