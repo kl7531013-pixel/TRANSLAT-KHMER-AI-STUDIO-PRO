@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import tempfile
 import uuid
+import unicodedata
 from pathlib import Path
 
 import requests
@@ -60,6 +61,7 @@ def gemini_translate(text, source="auto"):
     configured_model = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
     # Prefer the current low-cost/free-tier model even if Render still has an old model set.
     models = list(dict.fromkeys(["gemini-3.5-flash-lite", configured_model]))
+    text = unicodedata.normalize("NFC", str(text or ""))
     prompt = ("Translate the COMPLETE spoken dialogue into fluent, natural Khmer as a native Cambodian speaker would say it. "
               "Preserve every idea, detail, name, relationship, negation, number and emotional nuance from the source; never summarize, shorten, skip, or invent content. "
               "Use natural spoken Khmer word order and everyday expressions, not stiff word-for-word translation. "
@@ -87,7 +89,7 @@ def gemini_translate(text, source="auto"):
                 candidates = r.json().get("candidates", [])
                 answer = "".join(p.get("text", "") for p in candidates[0].get("content", {}).get("parts", [])) if candidates else ""
                 if answer.strip():
-                    return answer.strip()
+                    return unicodedata.normalize("NFC", answer.strip())
                 last = "Gemini returned empty text"
             except requests.RequestException as e:
                 last = str(e)
@@ -141,7 +143,7 @@ def gemini_translate_many(texts, source="auto", visual_context=""):
                     raw = "".join(p.get("text", "") for p in candidates[0].get("content", {}).get("parts", [])) if candidates else ""
                     data = json.loads(raw.strip())
                     rows = data.get("translations", [])
-                    mapped = {int(row["id"]): str(row["text"]).strip() for row in rows
+                    mapped = {int(row["id"]): unicodedata.normalize("NFC", str(row["text"]).strip()) for row in rows
                               if isinstance(row, dict) and "id" in row and row.get("text")}
                     if len(mapped) == len(batch) and all(i in mapped for i in range(len(batch))):
                         return batch_index, [mapped[i] for i in range(len(batch))]
@@ -285,9 +287,11 @@ def run_cmd(args):
     return p.stdout
 
 def split_manual_transcript(text, duration, max_segments=80, max_chars=180):
-    """Turn pasted text into short, time-aligned subtitle/TTS segments."""
+    """Split text without ever separating Khmer vowel/diacritic grapheme clusters."""
     import re
-    raw_lines = [line.strip() for line in str(text or "").splitlines() if line.strip()]
+    import regex as grapheme_regex
+    text = unicodedata.normalize("NFC", str(text or ""))
+    raw_lines = [line.strip() for line in text.splitlines() if line.strip()]
     sentences = []
     for line in raw_lines:
         parts = re.split(r"(?<=[.!?。！？។])\s*", line)
@@ -309,14 +313,19 @@ def split_manual_transcript(text, duration, max_segments=80, max_chars=180):
                 current = candidate
         if current:
             chunks.append(current)
-    # Khmer text may contain no spaces; split any unusually long run safely.
+    # Never slice Khmer by Python code-point index: dependent vowels and
+    # combining signs must stay attached to their base consonant.
     bounded = []
     for chunk in chunks:
-        while len(chunk) > max_chars:
-            bounded.append(chunk[:max_chars])
-            chunk = chunk[max_chars:]
-        if chunk:
-            bounded.append(chunk)
+        clusters = grapheme_regex.findall(r"\\X", chunk)
+        current = ""
+        for cluster in clusters:
+            if len(current) + len(cluster) > max_chars and current:
+                bounded.append(current)
+                current = ""
+            current += cluster
+        if current:
+            bounded.append(current)
     if len(bounded) > max_segments:
         # Merge overflow into the final allowed segment instead of creating
         # hundreds of tiny TTS requests on low-memory instances.
@@ -376,7 +385,7 @@ def gemini_transcribe_audio(audio_path: Path, source="auto"):
                 rows = data.get("segments", [])
                 result = []
                 for row in rows:
-                    text = str(row.get("text", "")).strip()
+                    text = unicodedata.normalize("NFC", str(row.get("text", "")).strip())
                     start = max(0.0, float(row.get("start", 0)))
                     end = max(start + 0.1, float(row.get("end", start + 2)))
                     if text:
@@ -597,7 +606,8 @@ def process_video(payload: ProcessRequest, progress_callback=None):
             raise RuntimeError("មិនបានរកឃើញសំឡេងនិយាយក្នុងវីដេអូ")
         if progress_callback:
             progress_callback(48, "កំពុងបកប្រែអត្ថបទជាភាសាខ្មែរ")
-        translated = gemini_translate_many([x["text"] for x in segments], language, visual_context)
+        translated = [unicodedata.normalize("NFC", str(value)) for value in
+                      gemini_translate_many([x["text"] for x in segments], language, visual_context)]
         if progress_callback:
             progress_callback(62, "បកប្រែរួចរាល់ កំពុងរៀបចំ Subtitle")
         srt = work / "khmer.srt"
@@ -671,7 +681,9 @@ def process_video(payload: ProcessRequest, progress_callback=None):
         # Force libass to load the installed Khmer font explicitly. A missing font
         # silently falls back to tofu/square glyphs on some Linux containers.
         khmer_fonts = "/usr/share/fonts/truetype/noto"
-        subtitle_style = "FontName=Noto Sans Khmer,FontSize=24,Outline=2,Shadow=1,Alignment=2,MarginV=82,WrapStyle=2"
+        # WrapStyle=0 lets libass wrap long dialogue naturally. NFC keeps Khmer
+        # dependent vowels/diacritics in canonical order; libass handles shaping.
+        subtitle_style = "FontName=Noto Sans Khmer,FontSize=24,Outline=2,Shadow=1,Alignment=2,MarginV=82,WrapStyle=0"
         # Apply the user-positioned blur box to the exported video, not only the browser preview.
         # Coordinates are normalized (0..1) against the same 9:16 cover-cropped frame.
         video_chain = "scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280"
