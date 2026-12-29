@@ -3,6 +3,7 @@ import asyncio
 import base64
 import json
 import mimetypes
+import queue
 import os
 import shutil
 import subprocess
@@ -646,7 +647,39 @@ def process_video(payload: ProcessRequest, progress_callback=None):
 # application workers and survives a process restart (active work itself cannot survive a restart).
 JOBS = {}
 JOB_LOCK = threading.Lock()
-PROCESS_LOCK = threading.Lock()
+PROCESS_LOCK = threading.Lock()  # compatibility for older imports
+JOB_QUEUE = queue.Queue()
+WORKER_LOCK = threading.Lock()
+WORKER_STARTED = False
+QUEUED_JOB_IDS = set()
+
+
+def _job_worker():
+    while True:
+        job_id, payload = JOB_QUEUE.get()
+        try:
+            _run_job(job_id, payload)
+        except Exception as exc:
+            _save_job(job_id, {"status": "failed", "progress": 0,
+                               "message": str(exc), "payload": payload.dict()})
+        finally:
+            with WORKER_LOCK:
+                QUEUED_JOB_IDS.discard(job_id)
+            JOB_QUEUE.task_done()
+
+
+def enqueue_job(job_id, payload):
+    """Run one video job at a time to avoid competing FFmpeg/TTS workloads."""
+    global WORKER_STARTED
+    with WORKER_LOCK:
+        if job_id in QUEUED_JOB_IDS:
+            return False
+        QUEUED_JOB_IDS.add(job_id)
+        if not WORKER_STARTED:
+            threading.Thread(target=_job_worker, name="video-job-worker", daemon=True).start()
+            WORKER_STARTED = True
+        JOB_QUEUE.put((job_id, payload))
+    return True
 
 def _job_file(job_id):
     if not job_id or not all(ch in "0123456789abcdef" for ch in job_id.lower()):
@@ -713,9 +746,8 @@ def _run_job(job_id, payload):
             if not restored or not source_path.is_file():
                 raise RuntimeError("មិនអាចស្ដារវីដេអូពី Supabase Storage បានទេ។ សូមពិនិត្យ Bucket និង Secret Key រួច Upload ម្ដងទៀត")
         update_progress(3, "ឯកសាររួចរាល់៖ កំពុងរង់ចាំម៉ាស៊ីនដំណើរការ...")
-        with PROCESS_LOCK:
-            update_progress(4, "ចាប់ផ្ដើមស្ដាប់សំឡេង និងដំណើរការវីដេអូ")
-            result = process_video(payload, progress_callback=update_progress)
+        update_progress(4, "ចាប់ផ្ដើមស្ដាប់សំឡេង និងដំណើរការវីដេអូ")
+        result = process_video(payload, progress_callback=update_progress)
         _save_job(job_id, {"status": "completed", "progress": 100, "message": "រួចរាល់",
                            "result": result, "payload": payload_data})
     except Exception as exc:
@@ -727,8 +759,7 @@ def process_endpoint(payload: ProcessRequest):
     job_id = uuid.uuid4().hex
     _save_job(job_id, {"status": "queued", "progress": 0, "message": "បានដាក់ក្នុងជួរ",
                        "payload": payload.dict()})
-    thread = threading.Thread(target=_run_job, args=(job_id, payload), daemon=True)
-    thread.start()
+    enqueue_job(job_id, payload)
     return {"success": True, "job_id": job_id, "status": "queued"}
 
 @app.get("/api/jobs/{job_id}")
@@ -754,8 +785,7 @@ async def resume_interrupted_jobs():
             if not isinstance(payload_data, dict):
                 continue
             payload = ProcessRequest(**payload_data)
-            thread = threading.Thread(target=_run_job, args=(job_id, payload), daemon=True)
-            thread.start()
+            enqueue_job(job_id, payload)
         except Exception:
             continue
 
@@ -816,7 +846,7 @@ async def retry_job(job_id: str):
     payload = ProcessRequest(**payload_data)
     _save_job(new_id, {"status": "queued", "progress": 0, "message": "បានដាក់ការងារឡើងវិញ",
                        "payload": payload_data, "retry_of": job_id})
-    threading.Thread(target=_run_job, args=(new_id, payload), daemon=True).start()
+    enqueue_job(new_id, payload)
     return {"success": True, "job_id": new_id, "status": "queued"}
 
 @app.get("/manifest.json", include_in_schema=False)
