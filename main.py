@@ -99,7 +99,8 @@ def gemini_translate_many(texts, source="auto", visual_context=""):
     if not keys:
         raise RuntimeError("មិនទាន់កំណត់ GEMINI_API_KEY នៅ Render Environment ទេ")
     # Larger batches reduce Gemini API round trips while preserving bounded payload size.
-    batch_size = 20
+    # Keep prompt/response buffers small on 512 MB instances.
+    batch_size = max(5, min(12, int(os.getenv("TRANSLATION_BATCH_SIZE", "12"))))
     batches = [texts[i:i + batch_size] for i in range(0, len(texts), batch_size)]
     models = list(dict.fromkeys([os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip(),
                                  "gemini-3.5-flash-lite"]))
@@ -145,7 +146,8 @@ def gemini_translate_many(texts, source="auto", visual_context=""):
         return batch_index, translated
     # Two network-bound batch requests overlap with bounded memory usage.
     results = [None] * len(batches)
-    with ThreadPoolExecutor(max_workers=2) as pool:
+    # Avoid overlapping large Gemini request/response buffers.
+    with ThreadPoolExecutor(max_workers=1) as pool:
         for batch_index, translated in pool.map(translate_batch, enumerate(batches)):
             results[batch_index] = translated
     return [value for batch in results for value in batch]
@@ -259,6 +261,8 @@ def run_cmd(args):
     # Limit filter and codec threads for audio extraction, TTS conversion and export.
     command = list(args)
     if command and Path(command[0]).name == "ffmpeg":
+        if "-loglevel" not in command:
+            command[1:1] = ["-nostdin", "-loglevel", "error"]
         if "-filter_threads" not in command:
             command[1:1] = ["-filter_threads", "1", "-filter_complex_threads", "1"]
         if "-threads" not in command:
@@ -267,7 +271,7 @@ def run_cmd(args):
             command.insert(max(1, len(command) - 1), "1")
     env = os.environ.copy()
     env.update({"OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1", "MKL_NUM_THREADS": "1"})
-    p = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+    p = subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, env=env)
     if p.returncode:
         raise RuntimeError((p.stderr or "Processing command failed")[-2500:])
     return p.stdout
@@ -480,7 +484,7 @@ def process_video(payload: ProcessRequest, progress_callback=None):
             ocr_source = work / "ocr_source.mp4"
             run_cmd([
                 "ffmpeg", "-y", "-i", str(src),
-                "-vf", "scale=720:720:force_original_aspect_ratio=decrease:force_divisible_by=2,fps=24,setsar=1",
+                "-vf", "scale=720:1280:force_original_aspect_ratio=decrease:force_divisible_by=2,fps=24,setsar=1",
                 "-an", "-c:v", "libx264", "-preset", "ultrafast",
                 "-threads", "1", "-crf", "30", "-pix_fmt", "yuv420p",
                 str(ocr_source),
@@ -499,8 +503,8 @@ def process_video(payload: ProcessRequest, progress_callback=None):
             if progress_callback:
                 progress_callback(9, "AI កំពុងវិភាគឈុតឆាក ទីតាំង និងតួអង្គក្នុងវីដេអូ")
             visual_context = gemini_analyze_video_frames(working_src, duration, work, progress_callback)
-        # Shorter audio chunks reduce peak RAM while encoding audio as base64 for Gemini.
-        chunk_seconds = max(30, min(60, int(payload.segment_minutes) * 60))
+        # 30-second chunks bound base64 and JSON request memory on small instances.
+        chunk_seconds = 30
         segments = []
         language = payload.source_language
         audio_chunks = max(1, (int(duration) + chunk_seconds - 1) // chunk_seconds)
@@ -537,13 +541,9 @@ def process_video(payload: ProcessRequest, progress_callback=None):
         with srt.open("w", encoding="utf-8") as sf:
             for i, (seg, text) in enumerate(zip(segments, translated), 1):
                 sf.write(str(i) + "\n" + srt_time(seg["start"]) + " --> " + srt_time(seg["end"]) + "\n" + text + "\n\n")
-        try:
-            available = asyncio.run(edge_tts.list_voices())
-        except Exception:
-            available = []
+        # Use the selected Khmer neural voice directly; avoid downloading the full catalogue.
         voice_name = "km-KH-PisethNeural" if payload.voice == "male" else "km-KH-SreymomNeural"
-        gender = "Male" if payload.voice == "male" else "Female"
-        voices = [voice_name] + [v["Name"] for v in available if v.get("Locale") == "km-KH" and v.get("Gender") == gender]
+        voices = [voice_name]
         playlist = []
         used_voice = voice_name
         if segments[0]["start"] > 0.05:
