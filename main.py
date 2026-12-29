@@ -283,7 +283,7 @@ def split_manual_transcript(text, duration, max_segments=80, max_chars=180):
     raw_lines = [line.strip() for line in str(text or "").splitlines() if line.strip()]
     sentences = []
     for line in raw_lines:
-        parts = re.split(r"(?<=[.!?。！？។])\\s+", line)
+        parts = re.split(r"(?<=[.!?。！？។])\\s*", line)
         sentences.extend(part.strip() for part in parts if part.strip())
     if not sentences:
         sentences = [str(text or "").strip()]
