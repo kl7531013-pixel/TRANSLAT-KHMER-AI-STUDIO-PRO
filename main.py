@@ -480,7 +480,7 @@ def process_video(payload: ProcessRequest, progress_callback=None):
             ocr_source = work / "ocr_source.mp4"
             run_cmd([
                 "ffmpeg", "-y", "-i", str(src),
-                "-vf", "scale=720:720:force_original_aspect_ratio=decrease,fps=24",
+                "-vf", "scale=720:720:force_original_aspect_ratio=decrease:force_divisible_by=2,fps=24,setsar=1",
                 "-an", "-c:v", "libx264", "-preset", "ultrafast",
                 "-threads", "1", "-crf", "30", "-pix_fmt", "yuv420p",
                 str(ocr_source),
