@@ -245,11 +245,12 @@ async def translate_text(payload: TranslationRequest):
 
 class ProcessRequest(BaseModel):
     filename: str
-    source_language: str = "auto"
-    voice: str = "female"
+    source_language: str | None = "auto"
+    voice: str | None = "female"
     segment_minutes: int = Field(default=5, ge=1, le=20)
-    title: str = ""
-    ticker: str = ""
+    title: str | None = ""
+    ticker: str | None = ""
+    transcript: str | None = Field(default="", max_length=20000)
     blur_x: float | None = None
     blur_y: float | None = None
     blur_w: float | None = None
@@ -285,6 +286,7 @@ def srt_time(seconds):
 
 def gemini_transcribe_audio(audio_path: Path, source="auto"):
     audio_data = base64.b64encode(audio_path.read_bytes()).decode("ascii")
+    source = str(source or "auto")
     prompt = (
         "Transcribe every spoken line and return ONLY JSON: "
         '{"language":"English","segments":[{"start":0.0,"end":3.0,"speaker":"SPEAKER_1","emotion":"neutral","text":"spoken words"}]}. '
@@ -506,9 +508,13 @@ def process_video(payload: ProcessRequest, progress_callback=None):
         # 30-second chunks bound base64 and JSON request memory on small instances.
         chunk_seconds = 30
         segments = []
-        language = payload.source_language
+        language = str(payload.source_language or "auto")
+        manual_transcript = str(payload.transcript or "").strip()
+        if manual_transcript:
+            segments = [{"start": 0.0, "end": duration, "text": manual_transcript,
+                         "speaker": "SPEAKER_1", "emotion": "neutral"}]
         audio_chunks = max(1, (int(duration) + chunk_seconds - 1) // chunk_seconds)
-        for chunk_index, offset in enumerate(range(0, int(duration) + 1, chunk_seconds)):
+        for chunk_index, offset in enumerate([] if manual_transcript else range(0, int(duration) + 1, chunk_seconds)):
             length = min(chunk_seconds, duration - offset)
             if length <= 0:
                 break
@@ -670,6 +676,7 @@ def process_video(payload: ProcessRequest, progress_callback=None):
         return {"success": True, "filename": output_name, "url": output_url,
                 "storage": "supabase" if external_storage.configured() else "local",
                 "segments": len(segments), "detected_language": language, "voice": used_voice,
+                "translated_text": "\n".join(translated),
                 "speakers": sorted(set(x.get("speaker", "SPEAKER_1") for x in segments)),
                 "scene_analysis": bool(visual_context), "ocr_regions_removed": ocr_regions,
                 "message": "វីដេអូបកប្រែរួចរាល់"}
