@@ -145,7 +145,7 @@ def gemini_translate_many(texts, source="auto", visual_context=""):
         return batch_index, translated
     # Small bounded concurrency improves throughput without flooding Gemini quota.
     results = [None] * len(batches)
-    with ThreadPoolExecutor(max_workers=min(3, len(batches))) as pool:
+    with ThreadPoolExecutor(max_workers=1) as pool:
         for batch_index, translated in pool.map(translate_batch, enumerate(batches)):
             results[batch_index] = translated
     return [value for batch in results for value in batch]
@@ -361,7 +361,16 @@ def remove_original_text_video(source: Path, destination: Path, progress_callbac
             if not ok:
                 break
             if frame_index % sample_every == 0:
-                data = pytesseract.image_to_data(frame, lang="khm+eng", config="--psm 11",
+                # OCR on a bounded thumbnail to avoid allocating Tesseract buffers at
+                # the source video's full 1080p/4K resolution.
+                ocr_scale = min(1.0, 960.0 / max(width, height))
+                if ocr_scale < 1.0:
+                    ocr_frame = cv2.resize(frame, (max(1, int(width * ocr_scale)),
+                                                   max(1, int(height * ocr_scale))),
+                                           interpolation=cv2.INTER_AREA)
+                else:
+                    ocr_frame = frame
+                data = pytesseract.image_to_data(ocr_frame, lang="khm+eng", config="--psm 11",
                                                   output_type=pytesseract.Output.DICT)
                 boxes = []
                 for i, raw_text in enumerate(data.get("text", [])):
@@ -373,15 +382,15 @@ def remove_original_text_video(source: Path, destination: Path, progress_callbac
                         confidence = -1
                     if confidence < 45:
                         continue
-                    x, y = int(data["left"][i]), int(data["top"][i])
-                    w, h = int(data["width"][i]), int(data["height"][i])
+                    x, y = int(data["left"][i] / ocr_scale), int(data["top"][i] / ocr_scale)
+                    w, h = int(data["width"][i] / ocr_scale), int(data["height"][i] / ocr_scale)
                     if w < 8 or h < 8:
                         continue
                     pad = max(3, int(h * 0.22))
                     boxes.append((max(0,x-pad), max(0,y-pad), min(width-1,x+w+pad), min(height-1,y+h+pad)))
                 detected_regions += len(boxes)
             if boxes:
-                mask = cv2.UMat(height, width, cv2.CV_8UC1).get()
+                mask = __import__("numpy").zeros((height, width), dtype="uint8")
                 for x1,y1,x2,y2 in boxes:
                     cv2.rectangle(mask, (x1,y1), (x2,y2), 255, -1)
                 frame = cv2.inpaint(frame, mask, 3, cv2.INPAINT_TELEA)
@@ -401,13 +410,13 @@ def gemini_analyze_video_frames(video_path: Path, duration: float, work: Path, p
     """Sample keyframes and ask Gemini Vision for scene, visible-character and role context."""
     frames = []
     # Keep requests small for Render Free: up to 8 keyframes, JPEG thumbnails.
-    sample_count = min(8, max(2, int(duration // 12) + 1))
+    sample_count = min(3, max(1, int(duration // 30) + 1))
     for index in range(sample_count):
         timestamp = min(max(0.0, duration - 0.2), index * duration / max(1, sample_count - 1))
         frame_path = work / ("scene_" + str(index) + ".jpg")
         try:
             run_cmd(["ffmpeg", "-y", "-ss", str(timestamp), "-i", str(video_path),
-                     "-frames:v", "1", "-vf", "scale=640:-2", "-q:v", "6", str(frame_path)])
+                     "-frames:v", "1", "-vf", "scale=480:-2", "-q:v", "6", str(frame_path)])
             if frame_path.is_file() and frame_path.stat().st_size > 500:
                 frames.append((timestamp, frame_path))
         except Exception as exc:
@@ -476,7 +485,7 @@ def process_video(payload: ProcessRequest, progress_callback=None):
             progress_callback(9, "AI កំពុងវិភាគឈុតឆាក ទីតាំង និងតួអង្គក្នុងវីដេអូ")
         visual_context = gemini_analyze_video_frames(working_src, duration, work, progress_callback)
         # Shorter audio chunks reduce peak RAM while encoding audio as base64 for Gemini.
-        chunk_seconds = max(60, min(180, int(payload.segment_minutes) * 60))
+        chunk_seconds = max(30, min(60, int(payload.segment_minutes) * 60))
         segments = []
         language = payload.source_language
         audio_chunks = max(1, (int(duration) + chunk_seconds - 1) // chunk_seconds)
@@ -486,7 +495,7 @@ def process_video(payload: ProcessRequest, progress_callback=None):
                 break
             audio = work / ("audio_" + str(offset) + ".mp3")
             run_cmd(["ffmpeg", "-y", "-ss", str(offset), "-i", str(working_src), "-t", str(length),
-                     "-vn", "-ac", "1", "-ar", "16000", "-b:a", "48k", str(audio)])
+                     "-vn", "-ac", "1", "-ar", "16000", "-b:a", "32k", str(audio)])
             if audio.exists() and audio.stat().st_size > 256:
                 found, detected = gemini_transcribe_audio(audio, payload.source_language)
                 if language == "auto" and detected:
