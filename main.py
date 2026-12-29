@@ -317,7 +317,7 @@ def split_manual_transcript(text, duration, max_segments=80, max_chars=180):
     # combining signs must stay attached to their base consonant.
     bounded = []
     for chunk in chunks:
-        clusters = grapheme_regex.findall(r"\\X", chunk)
+        clusters = grapheme_regex.findall(r"\X", chunk)
         current = ""
         for cluster in clusters:
             if len(current) + len(cluster) > max_chars and current:
