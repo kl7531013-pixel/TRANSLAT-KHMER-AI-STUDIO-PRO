@@ -1,8 +1,9 @@
-"""Cloud persistence and safe recovery for Render deployments.
+"""Cloud persistence and conservative recovery for Render deployments.
 
 Supabase is optional. When configured, uploads, outputs and job records are
-mirrored to Supabase. Without it, the app falls back to local temporary storage
-and resumes interrupted jobs when their source files still exist.
+mirrored to Supabase. Queued jobs may be resumed after a restart. Jobs that
+were actively processing are marked failed instead of being replayed
+automatically, avoiding an OOM/restart loop on small instances.
 """
 import logging
 import threading
@@ -115,13 +116,39 @@ async def restore_interrupted_jobs():
         try:
             job_id = state_file.stem
             data = main._load_job(job_id) or {}
-            if data.get("status") not in ("queued", "processing"):
+            status = data.get("status")
+
+            # A processing job was interrupted mid-FFmpeg/Gemini operation.
+            # Replaying it automatically can repeatedly exceed Render Free's
+            # 512 MB limit and cause the instance to restart in a loop. Keep
+            # the job in history and let the user explicitly press Retry.
+            if status == "processing":
+                main._save_job(job_id, {
+                    **data,
+                    "status": "failed",
+                    "progress": 0,
+                    "message": (
+                        "Server បាន Restart ខណៈកំពុងដំណើរការ។ "
+                        "ការងារមិនត្រូវបានដំណើរការឡើងវិញស្វ័យប្រវត្តិទេ "
+                        "ដើម្បីការពារ RAM លើសកម្រិត។ សូមចុច Retry ដោយដៃ។"
+                    ),
+                })
+                failed += 1
+                continue
+
+            # Only jobs that had not started processing are safe to resume.
+            if status != "queued":
                 continue
             payload_data = data.get("payload")
             if not isinstance(payload_data, dict):
                 continue
             filename = Path(str(payload_data.get("filename", ""))).name
             if not filename:
+                main._save_job(job_id, {
+                    **data, "status": "failed", "progress": 0,
+                    "message": "ព័ត៌មានវីដេអូមិនត្រឹមត្រូវក្រោយ Server Restart។ សូម Upload វីដេអូម្ដងទៀត។",
+                })
+                failed += 1
                 continue
             source_path = main.UPLOAD_DIR / filename
             if not source_path.is_file() and cloud.configured():
@@ -131,7 +158,7 @@ async def restore_interrupted_jobs():
                     **data,
                     "status": "failed",
                     "progress": 0,
-                    "message": "រកមិនឃើញវីដេអូដើមក្រោយ Server Restart។ សូម Upload ម្ដងទៀត។",
+                    "message": "រកមិនឃើញវីដេអូដើមក្រោយ Server Restart។ សូម Upload វីដេអូម្ដងទៀត។",
                 })
                 failed += 1
                 continue
@@ -141,7 +168,10 @@ async def restore_interrupted_jobs():
         except Exception:
             log.exception("Could not recover interrupted job file %s", state_file.name)
 
-    log.info("Startup recovery finished: %s resumed, %s marked failed", recovered, failed)
+    log.info(
+        "Startup recovery finished: %s queued jobs resumed, %s interrupted jobs marked failed",
+        recovered, failed,
+    )
 
 
 app = main.app
