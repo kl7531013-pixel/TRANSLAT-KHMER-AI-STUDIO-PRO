@@ -61,6 +61,64 @@ class CloudMediaMiddleware(BaseHTTPMiddleware):
 
 main.app.add_middleware(CloudMediaMiddleware)
 
+@main.app.get("/api/diagnostics")
+async def runtime_diagnostics():
+    """Report operational readiness without exposing credentials or secret values."""
+    import os
+    import shutil
+
+    def read_int(path):
+        try:
+            value = Path(path).read_text(encoding="utf-8").strip()
+            if value == "max":
+                return None
+            return int(value)
+        except (OSError, ValueError):
+            return None
+
+    memory_current = read_int("/sys/fs/cgroup/memory.current")
+    memory_limit = read_int("/sys/fs/cgroup/memory.max")
+    if memory_current is None:
+        memory_current = read_int("/sys/fs/cgroup/memory/memory.usage_in_bytes")
+    if memory_limit is None:
+        memory_limit = read_int("/sys/fs/cgroup/memory/memory.limit_in_bytes")
+
+    disk = shutil.disk_usage(main.DATA_DIR)
+    gemini_keys = main.gemini_keys()
+    storage_ready = cloud.configured()
+    storage_status = "not_configured"
+    if storage_ready:
+        try:
+            cloud.list_jobs(limit=1)
+            storage_status = "connected"
+        except Exception:
+            log.exception("Runtime diagnostics: Supabase check failed")
+            storage_status = "error"
+
+    return {
+        "status": "ok",
+        "backend": "running",
+        "ffmpeg": bool(shutil.which("ffmpeg")),
+        "ffprobe": bool(shutil.which("ffprobe")),
+        "tesseract": bool(shutil.which("tesseract")),
+        "gemini_configured": bool(gemini_keys),
+        "gemini_key_count": len(gemini_keys),
+        "gemini_model": os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite"),
+        "transcription_model": os.getenv("GEMINI_TRANSCRIBE_MODEL", "gemini-3.8-flash"),
+        "storage": storage_status,
+        "memory": {
+            "used_bytes": memory_current,
+            "limit_bytes": memory_limit,
+            "used_percent": round(memory_current * 100 / memory_limit, 1)
+                if memory_current is not None and memory_limit and memory_limit > 0 else None,
+        },
+        "disk": {
+            "free_bytes": disk.free,
+            "total_bytes": disk.total,
+        },
+    }
+
+
 
 @main.app.get("/api/storage/status")
 async def storage_status():
