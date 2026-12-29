@@ -629,11 +629,13 @@ def process_video(payload: ProcessRequest, progress_callback=None):
             ",subtitles='" + srt_path + "':charenc=UTF-8:fontsdir=" + khmer_fonts +
             ":force_style='" + subtitle_style + "'"
         )
-        if payload.title.strip():
-            title = payload.title.replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'").replace("%", "\\%")
+        title_text = str(payload.title or "").strip()
+        if title_text:
+            title = title_text.replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'").replace("%", "\\%")
             video_chain += ",drawtext=text='" + title + "':fontfile=/usr/share/fonts/truetype/noto/NotoSansKhmer-Regular.ttf:fontcolor=white:fontsize=30:borderw=3:x=(w-text_w)/2:y=h*0.05"
-        if payload.ticker.strip():
-            ticker = payload.ticker.replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'").replace("%", "\\%")
+        ticker_text = str(payload.ticker or "").strip()
+        if ticker_text:
+            ticker = ticker_text.replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'").replace("%", "\\%")
             video_chain += ",drawtext=text='" + ticker + "':fontfile=/usr/share/fonts/truetype/noto/NotoSansKhmer-Regular.ttf:fontcolor=white:fontsize=22:borderw=2:x=w-mod(t*100\\,w+text_w):y=h*0.90"
         video_graph = "[0:v]" + video_chain + "[vout]"
         # Keep a quiet amount of the original track (music/ambience) under the
