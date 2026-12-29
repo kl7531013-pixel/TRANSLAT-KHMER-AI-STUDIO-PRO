@@ -473,9 +473,20 @@ def process_video(payload: ProcessRequest, progress_callback=None):
         ocr_regions = 0
         if payload.remove_original_text:
             if progress_callback:
-                progress_callback(2, "កំពុងចាប់ផ្ដើម OCR និង Inpainting")
+                progress_callback(2, "កំពុងបង្រួមវីដេអូសម្រាប់ OCR ដើម្បីសន្សំ RAM")
+            # OpenCV/Tesseract otherwise allocate full-resolution frames and masks.
+            # The final export is 720x1280, so OCR at <=720px and 24fps is a
+            # practical bounded working size for Render Free's 512 MB instance.
+            ocr_source = work / "ocr_source.mp4"
+            run_cmd([
+                "ffmpeg", "-y", "-i", str(src),
+                "-vf", "scale=720:720:force_original_aspect_ratio=decrease,fps=24",
+                "-an", "-c:v", "libx264", "-preset", "ultrafast",
+                "-threads", "1", "-crf", "30", "-pix_fmt", "yuv420p",
+                str(ocr_source),
+            ])
             cleaned_video = work / "ocr_cleaned.mp4"
-            ocr_regions = remove_original_text_video(src, cleaned_video, progress_callback)
+            ocr_regions = remove_original_text_video(ocr_source, cleaned_video, progress_callback)
             if ocr_regions:
                 working_src = cleaned_video
             elif progress_callback:
@@ -494,7 +505,9 @@ def process_video(payload: ProcessRequest, progress_callback=None):
             if length <= 0:
                 break
             audio = work / ("audio_" + str(offset) + ".mp3")
-            run_cmd(["ffmpeg", "-y", "-ss", str(offset), "-i", str(working_src), "-t", str(length),
+            # Always transcribe the original upload: the OCR-cleaned intermediate
+            # intentionally contains video only.
+            run_cmd(["ffmpeg", "-y", "-ss", str(offset), "-i", str(src), "-t", str(length),
                      "-vn", "-ac", "1", "-ar", "16000", "-b:a", "32k", str(audio)])
             if audio.exists() and audio.stat().st_size > 256:
                 found, detected = gemini_transcribe_audio(audio, payload.source_language)
@@ -623,12 +636,15 @@ def process_video(payload: ProcessRequest, progress_callback=None):
         # Khmer dub instead of discarding the source audio completely.
         audio_probe = subprocess.run(
             ["ffprobe", "-v", "error", "-select_streams", "a:0",
-             "-show_entries", "stream=index", "-of", "csv=p=0", str(working_src)],
+             "-show_entries", "stream=index", "-of", "csv=p=0", str(src)],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
         )
         if audio_probe.returncode == 0 and audio_probe.stdout.strip():
-            run_cmd(["ffmpeg", "-y", "-filter_threads", "1", "-filter_complex_threads", "1", "-i", str(working_src), "-i", str(dubbed),
-                     "-filter_complex", video_graph + ";[0:a:0]volume=0.18[original];[1:a:0]volume=1.0[dub];"
+            # Keep original ambience/music even when OCR created a video-only
+            # intermediate. The third input supplies the original audio track.
+            run_cmd(["ffmpeg", "-y", "-filter_threads", "1", "-filter_complex_threads", "1",
+                     "-i", str(working_src), "-i", str(dubbed), "-i", str(src),
+                     "-filter_complex", video_graph + ";[2:a:0]volume=0.18[original];[1:a:0]volume=1.0[dub];"
                                         "[original][dub]amix=inputs=2:duration=first:dropout_transition=2[aout]",
                      "-map", "[vout]", "-map", "[aout]",
                      "-c:v", "libx264", "-preset", "ultrafast", "-threads", "1", "-crf", "27",
