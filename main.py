@@ -802,21 +802,31 @@ async def get_job(job_id: str):
 
 @app.on_event("startup")
 async def resume_interrupted_jobs():
-    # Persistent disk keeps uploads and job metadata across deploys/restarts.
-    # Re-queue any job that was active when the previous process stopped.
+    # Only jobs that never started processing are safe to resume automatically.
+    # Replaying an interrupted FFmpeg/Gemini job on Render Free can trigger an
+    # out-of-memory restart loop. Preserve the job for an explicit manual retry.
     for state_file in JOB_DIR.glob("*.json"):
         try:
             job_id = state_file.stem
             saved = json.loads(state_file.read_text(encoding="utf-8"))
-            if saved.get("status") not in ("queued", "processing"):
-                continue
+            status = saved.get("status")
             payload_data = saved.get("payload")
             if not isinstance(payload_data, dict):
                 continue
+            if status == "processing":
+                _save_job(job_id, {
+                    "status": "failed",
+                    "progress": 0,
+                    "message": "Server បាន Restart ខណៈកំពុងដំណើរការ។ ដើម្បីការពារ RAM កុំឱ្យលើសកម្រិត សូមចុច Retry ដោយដៃ។",
+                    "payload": payload_data,
+                })
+                continue
+            if status != "queued":
+                continue
             payload = ProcessRequest(**payload_data)
             enqueue_job(job_id, payload)
-        except Exception:
-            continue
+        except Exception as exc:
+            print("Startup job recovery skipped:", str(exc))
 
 @app.get("/api/history")
 async def get_history():
