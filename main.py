@@ -245,11 +245,12 @@ async def translate_text(payload: TranslationRequest):
 
 class ProcessRequest(BaseModel):
     filename: str
-    source_language: str = "auto"
-    voice: str = "female"
+    source_language: str | None = "auto"
+    voice: str | None = "female"
     segment_minutes: int = Field(default=5, ge=1, le=20)
-    title: str = ""
-    ticker: str = ""
+    title: str | None = ""
+    ticker: str | None = ""
+    transcript: str | None = Field(default="", max_length=20000)
     blur_x: float | None = None
     blur_y: float | None = None
     blur_w: float | None = None
@@ -276,6 +277,55 @@ def run_cmd(args):
         raise RuntimeError((p.stderr or "Processing command failed")[-2500:])
     return p.stdout
 
+def split_manual_transcript(text, duration, max_segments=80, max_chars=180):
+    """Turn pasted text into short, time-aligned subtitle/TTS segments."""
+    import re
+    raw_lines = [line.strip() for line in str(text or "").splitlines() if line.strip()]
+    sentences = []
+    for line in raw_lines:
+        parts = re.split(r"(?<=[.!?。！？។])\\s*", line)
+        sentences.extend(part.strip() for part in parts if part.strip())
+    if not sentences:
+        sentences = [str(text or "").strip()]
+    chunks = []
+    for sentence in sentences:
+        words = sentence.split()
+        if not words:
+            continue
+        current = ""
+        for word in words:
+            candidate = (current + " " + word).strip()
+            if len(candidate) > max_chars and current:
+                chunks.append(current)
+                current = word
+            else:
+                current = candidate
+        if current:
+            chunks.append(current)
+    # Khmer text may contain no spaces; split any unusually long run safely.
+    bounded = []
+    for chunk in chunks:
+        while len(chunk) > max_chars:
+            bounded.append(chunk[:max_chars])
+            chunk = chunk[max_chars:]
+        if chunk:
+            bounded.append(chunk)
+    if len(bounded) > max_segments:
+        # Merge overflow into the final allowed segment instead of creating
+        # hundreds of tiny TTS requests on low-memory instances.
+        bounded = bounded[:max_segments - 1] + [" ".join(bounded[max_segments - 1:])]
+    weights = [max(1, len(part)) for part in bounded]
+    total = sum(weights) or 1
+    cursor = 0.0
+    result = []
+    for index, (part, weight) in enumerate(zip(bounded, weights)):
+        end = duration if index == len(bounded) - 1 else cursor + duration * weight / total
+        result.append({"start": cursor, "end": end, "text": part,
+                       "speaker": "SPEAKER_1", "emotion": "neutral"})
+        cursor = end
+    return result
+
+
 def srt_time(seconds):
     ms = max(0, int(seconds * 1000))
     h, ms = divmod(ms, 3600000)
@@ -285,6 +335,7 @@ def srt_time(seconds):
 
 def gemini_transcribe_audio(audio_path: Path, source="auto"):
     audio_data = base64.b64encode(audio_path.read_bytes()).decode("ascii")
+    source = str(source or "auto")
     prompt = (
         "Transcribe every spoken line and return ONLY JSON: "
         '{"language":"English","segments":[{"start":0.0,"end":3.0,"speaker":"SPEAKER_1","emotion":"neutral","text":"spoken words"}]}. '
@@ -506,9 +557,14 @@ def process_video(payload: ProcessRequest, progress_callback=None):
         # 30-second chunks bound base64 and JSON request memory on small instances.
         chunk_seconds = 30
         segments = []
-        language = payload.source_language
+        language = str(payload.source_language or "auto")
+        manual_transcript = str(payload.transcript or "").strip()
+        if manual_transcript:
+            segments = split_manual_transcript(manual_transcript, duration)
+            if not segments:
+                raise RuntimeError("សូមបញ្ចូលអត្ថបទ Transcript ដែលអាចបកប្រែបាន")
         audio_chunks = max(1, (int(duration) + chunk_seconds - 1) // chunk_seconds)
-        for chunk_index, offset in enumerate(range(0, int(duration) + 1, chunk_seconds)):
+        for chunk_index, offset in enumerate([] if manual_transcript else range(0, int(duration) + 1, chunk_seconds)):
             length = min(chunk_seconds, duration - offset)
             if length <= 0:
                 break
@@ -670,6 +726,7 @@ def process_video(payload: ProcessRequest, progress_callback=None):
         return {"success": True, "filename": output_name, "url": output_url,
                 "storage": "supabase" if external_storage.configured() else "local",
                 "segments": len(segments), "detected_language": language, "voice": used_voice,
+                "translated_text": "\n".join(translated),
                 "speakers": sorted(set(x.get("speaker", "SPEAKER_1") for x in segments)),
                 "scene_analysis": bool(visual_context), "ocr_regions_removed": ocr_regions,
                 "message": "វីដេអូបកប្រែរួចរាល់"}
